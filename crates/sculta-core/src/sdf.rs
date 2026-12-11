@@ -76,6 +76,8 @@ pub struct SdfItem {
     pub open: f64,
     /// Caps/cones: band of (width, color) painted along the far end and the open edges (hems, gold trim).
     pub trim: Option<(f64, [f32; 4])>,
+    /// Trim is an embroidered band: edge lines plus a row of glyphs instead of a solid color.
+    pub trim_runes: bool,
 }
 
 impl SdfItem {
@@ -92,6 +94,7 @@ impl SdfItem {
             shell: 0.0,
             open: 0.0,
             trim: None,
+            trim_runes: false,
         }
     }
 }
@@ -1024,17 +1027,81 @@ fn mix4(a: [f32; 4], b: [f32; 4], t: f64) -> [f32; 4] {
     [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t, a[3] + (b[3] - a[3]) * t]
 }
 
-fn item_color(pr: &Prepared, p: Vec3) -> Option<[f32; 4]> {
+/// Embroidered band: a line at the edge, a line at the inner border, and procedural glyphs between.
+fn rune_band(along: f64, t: f64, w: f64, h: f64) -> bool {
+    // Too few cells for glyphs: a bar-dot stitch, then a double border, then solid trim.
+    if w * 0.42 < h * 7.0 {
+        if w < h * 5.0 {
+            return true;
+        }
+        if !(0.3..0.7).contains(&t) {
+            return t < 0.22 || t > 0.78;
+        }
+        if w < h * 8.0 {
+            return false;
+        }
+        let x = (along / (w * 0.45).max(h * 4.0)).rem_euclid(1.0);
+        return x < 0.28 || ((0.55..0.8).contains(&x) && (0.42..0.58).contains(&t));
+    }
+    if t < 0.17 || (0.76..0.9).contains(&t) {
+        return true;
+    }
+    if !(0.26..0.68).contains(&t) {
+        return false;
+    }
+    let cell = w * 0.5;
+    let cx = (along / cell).floor();
+    let (x, y) = ((along / cell) - cx, (t - 0.26) / 0.42);
+    // Each glyph picks a few strokes between points of a 3x3 grid.
+    const STROKES: [((f64, f64), (f64, f64)); 10] = [
+        ((0.5, 0.0), (0.5, 1.0)),
+        ((0.15, 0.5), (0.85, 0.5)),
+        ((0.15, 0.0), (0.85, 1.0)),
+        ((0.15, 1.0), (0.85, 0.0)),
+        ((0.15, 0.0), (0.15, 1.0)),
+        ((0.85, 0.0), (0.85, 1.0)),
+        ((0.15, 1.0), (0.85, 1.0)),
+        ((0.15, 0.0), (0.85, 0.0)),
+        ((0.5, 1.0), (0.85, 0.5)),
+        ((0.15, 0.5), (0.5, 0.0)),
+    ];
+    let mut hit = false;
+    for k in 0..3u64 {
+        let pick = (hash01(cx as i64, k as i64, 11, 5) * STROKES.len() as f64) as usize % STROKES.len();
+        let ((x0, y0), (x1, y1)) = STROKES[pick];
+        let (ex, ey) = (x1 - x0, y1 - y0);
+        let tt = (((x - x0) * ex + (y - y0) * ey) / (ex * ex + ey * ey)).clamp(0.0, 1.0);
+        let (dx, dy) = (x - x0 - ex * tt, y - y0 - ey * tt);
+        hit |= dx * dx + dy * dy < 0.13 * 0.13;
+    }
+    // A gap between glyphs keeps them readable.
+    hit && (0.08..0.92).contains(&x)
+}
+
+fn item_color(pr: &Prepared, p: Vec3, h: f64) -> Option<[f32; 4]> {
     let c = pr.item.color?;
     if let (Some((w, tc)), Some(ax)) = (pr.item.trim, pr.axis) {
-        let mut edge = ax.len - (p - ax.a).dot(ax.u);
+        let r = p - ax.a;
+        let u = r.dot(ax.u);
+        let hem = ax.len - u;
+        let mut edge = hem;
         if pr.item.open > 0.0 {
             if let Some(wd) = pr.wedge(p) {
                 edge = edge.min(wd.abs());
             }
         }
         if edge < w {
-            return Some(tc);
+            if !pr.item.trim_runes {
+                return Some(tc);
+            }
+            // Arc length around the axis along a hem, or distance along the axis on an open edge.
+            let along = if hem <= edge + 1e-9 {
+                let (x, y) = (r.dot(ax.side), r.dot(ax.front));
+                x.atan2(y) * (x * x + y * y).sqrt()
+            } else {
+                u
+            };
+            return Some(if rune_band(along, edge / w, w, h) { tc } else { mix4(c, [0.0, 0.0, 0.0, c[3]], 0.18) });
         }
     }
     Some(match pr.item.color2 {
@@ -1081,7 +1148,7 @@ fn paint_vertices(out: &mut PolyMesh, grid: &Grid, prep: &[Prepared], shade: Scu
             // Thin shells keep their own color instead of picking up whatever lies just beneath.
             let k = if it.shell > 0.0 { it.k.min(it.shell * 0.5) } else { it.k }.max(h * 0.5);
             if it.paint {
-                if let Some(c) = item_color(pr, p) {
+                if let Some(c) = item_color(pr, p, h) {
                     let w = (0.5 - 0.5 * pr.base_dist(p) / k).clamp(0.0, 1.0);
                     col = mix4(col, c, w * w * (3.0 - 2.0 * w));
                 }
@@ -1091,18 +1158,18 @@ fn paint_vertices(out: &mut PolyMesh, grid: &Grid, prep: &[Prepared], shade: Scu
             let g = if it.pattern != Pattern::None { pr.relief(p).1 } else { 0.0 };
             if it.subtract {
                 let w = (0.5 + 0.5 * (-d - f) / k).clamp(0.0, 1.0);
-                if let Some(c) = item_color(pr, p) {
+                if let Some(c) = item_color(pr, p, h) {
                     col = mix4(col, c, w);
                 }
                 groove *= 1.0 - w;
                 f = -smin(-f, d, it.k.max(0.0));
             } else if f.is_infinite() {
-                col = item_color(pr, p).unwrap_or(WHITE);
+                col = item_color(pr, p, h).unwrap_or(WHITE);
                 groove = g;
                 f = d;
             } else {
                 let w = (0.5 + 0.5 * (f - d) / k).clamp(0.0, 1.0);
-                col = mix4(col, item_color(pr, p).unwrap_or(WHITE), w);
+                col = mix4(col, item_color(pr, p, h).unwrap_or(WHITE), w);
                 groove += (g - groove) * w;
                 f = smin(f, d, it.k.max(0.0));
             }

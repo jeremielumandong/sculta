@@ -69,6 +69,11 @@ pub struct FigureSpec {
     pub head_tilt: f64,
     pub hand_scale: f64,
     pub head_only: bool,
+    /// Build the head here; off lets a separate finer-celled `head` part supply it.
+    pub draw_head: bool,
+    pub bracers: Option<Rgba>,
+    /// Embroidered rune bands inside every trim.
+    pub runes: bool,
 }
 
 impl FigureSpec {
@@ -110,6 +115,9 @@ impl FigureSpec {
             head_tilt: 0.0,
             hand_scale: 1.3,
             head_only: false,
+            draw_head: true,
+            bracers: None,
+            runes: false,
         }
     }
 }
@@ -199,6 +207,8 @@ pub fn build_figure(spec: &FigureSpec) -> Result<FigureOut, String> {
     let u = if spec.head_only { spec.height } else { spec.height / heads };
     let bh = if spec.head_only { 0.0 } else { spec.height - u };
     let kb = if spec.k >= 0.0 { spec.k } else { (bh.max(u * 3.0)) * 0.03 };
+    // Embroidery needs a wider band to stay legible at typical cell sizes.
+    let tw = if spec.runes { 1.7 } else { 1.0 };
     let mut g = Gen { items: Vec::new(), base: spec.base, face: spec.facing.to_radians() };
     let mut marks: Vec<(&'static str, Vec3)> = Vec::new();
     let skin = spec.skin;
@@ -249,6 +259,13 @@ pub fn build_figure(spec: &FigureSpec) -> Result<FigureOut, String> {
                 let btop = ankle + (knee - ankle) * tt;
                 g.cap(ankle, btop, 0.034 * b, 0.05 * b, kb * 0.3, Some(bc));
                 g.cap(btop - (btop - ankle).normalized() * 0.012 * b, btop, 0.056 * b, 0.056 * b, kb * 0.15, Some(shade(bc, 0.8)));
+                for f in [0.3, 0.62] {
+                    let c0 = ankle + (btop - ankle) * f;
+                    let d = (btop - ankle).normalized() * 0.006 * b;
+                    let r = 0.034 * b + (0.05 - 0.034) * b * f + 0.005 * b;
+                    g.cap(c0 - d, c0 + d, r, r, 0.0, Some(shade(bc, 0.7)));
+                    g.ball(c0 + Vec3::new(s * r * 0.75, -r * 0.65, 0.0), 0.009 * b, 0.0, Some(spec.trim.unwrap_or(rgb(0.75, 0.6, 0.3))));
+                }
             }
             marks.push(if s > 0.0 { ("l_foot", g.w(Vec3::new(ankle.x, ankle.y, 0.0))) } else { ("r_foot", g.w(Vec3::new(ankle.x, ankle.y, 0.0))) });
         }
@@ -280,6 +297,7 @@ pub fn build_figure(spec: &FigureSpec) -> Result<FigureOut, String> {
         let (upper, fore) = (0.205 * b, 0.172 * b);
         let hand_len = 0.108 * b * spec.hand_scale;
         let arm_r = wb.sqrt();
+        let mut joints: Vec<(Vec3, Vec3)> = Vec::new();
         for (i, s) in [(0usize, 1.0f64), (1, -1.0)] {
             let sh = Vec3::new(s * sw, 0.004 * b, sh_z);
             let pole = Vec3::new(s * 0.45, 0.8, -0.35);
@@ -315,13 +333,23 @@ pub fn build_figure(spec: &FigureSpec) -> Result<FigureOut, String> {
             g.cap(sh, elbow, 0.04 * arm_r * b, 0.031 * arm_r * b, kb * 0.6, Some(upper_col));
             g.ell((sh + elbow) * 0.5 + Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.038, 0.04, 0.06) * b * arm_r, Vec3::ZERO, kb * 0.5, Some(upper_col));
             g.cap(elbow, wrist, 0.033 * arm_r * b, 0.022 * arm_r * b, kb * 0.4, Some(sleeve));
+            joints.push((sh, elbow));
+            if let Some(bc) = spec.bracers {
+                let (p0, p1) = (elbow + (wrist - elbow) * 0.45, wrist - fdir * 0.004 * b);
+                g.cap(p0, p1, 0.034 * arm_r * b, 0.028 * arm_r * b, kb * 0.15, Some(bc));
+                for f in [0.25, 0.7] {
+                    let c0 = p0 + (p1 - p0) * f;
+                    let r = (0.034 - 0.006 * f) * arm_r * b + 0.004 * b;
+                    g.cap(c0 - fdir * 0.005 * b, c0 + fdir * 0.005 * b, r, r, 0.0, Some(shade(bc, 0.65)));
+                }
+            }
             if spec.sleeves == Sleeves::Bell {
-                let cuff = wrist + fdir * 0.02 * b;
-                let at = elbow + (wrist - elbow) * 0.15;
+                let cuff = if spec.bracers.is_some() { elbow + (wrist - elbow) * 0.55 } else { wrist + fdir * 0.02 * b };
+                let at = elbow + (wrist - elbow) * 0.08;
                 let it = g.cone(at, cuff, 0.04 * b, 0.075 * b, kb * 0.3, Some(top));
                 it.shell = 0.012 * b;
                 it.pattern = cloth_folds(0.035 * b, 0.006 * b);
-                it.trim = spec.trim.map(|c| (0.012 * b, c));
+                it.trim = spec.trim.map(|c| (0.012 * b * tw, c));
             }
             let hand_col = spec.gloves.unwrap_or(skin);
             hand(&mut g, wrist, fdir, nrm, s, hand_len, grip, hand_col);
@@ -334,14 +362,14 @@ pub fn build_figure(spec: &FigureSpec) -> Result<FigureOut, String> {
         if let Some(c) = spec.skirt {
             let it = g.cone(Vec3::new(0.0, 0.0, 0.68 * b), Vec3::new(0.0, 0.01 * b, hem + 0.01 * b), skirt_r * 0.85, skirt_r + 0.03 * b, kb * 0.6, Some(c));
             it.pattern = cloth_folds(0.05 * b, 0.008 * b);
-            it.trim = spec.trim.map(|t| (0.018 * b, t));
+            it.trim = spec.trim.map(|t| (0.018 * b * tw, t));
         }
         if let Some(c) = spec.robe {
             let it = g.cone(Vec3::new(0.0, 0.0, 0.72 * b), Vec3::new(0.0, 0.015 * b, hem), skirt_r * 0.9, skirt_r + 0.06 * b, kb * 0.4, Some(c));
             it.shell = 0.018 * b;
             it.open = spec.robe_open;
             it.pattern = cloth_folds(0.06 * b, 0.014 * b);
-            it.trim = spec.trim.map(|t| (0.02 * b, t));
+            it.trim = spec.trim.map(|t| (0.02 * b * tw, t));
         }
         if let Some(c) = spec.belt {
             g.ell(Vec3::new(0.0, 0.0, 0.665 * b), Vec3::new(0.1 * wb.sqrt() + 0.004, 0.08 * wb.sqrt(), 0.022) * b, Vec3::ZERO, kb * 0.15, Some(c));
@@ -362,17 +390,33 @@ pub fn build_figure(spec: &FigureSpec) -> Result<FigureOut, String> {
             it.shell = 0.02 * b;
             it.open = spec.cloak_open;
             it.pattern = cloth_folds(0.075 * b, 0.018 * b);
-            it.trim = spec.trim.map(|t| (0.022 * b, t));
+            it.trim = spec.trim.map(|t| (0.022 * b * tw, t));
+            // Cloth draped over the upper arms so they stay inside the cloak.
+            for &(sh, elbow) in &joints {
+                let it = g.cap(sh + Vec3::new(0.0, 0.006 * b, 0.012 * b), elbow + (elbow - sh) * 0.12, 0.064 * arm_r * b, 0.058 * arm_r * b, kb * 1.4, Some(c));
+                it.pattern = cloth_folds(0.04 * b, 0.008 * b);
+            }
             if spec.hood {
                 let hc = Vec3::new(0.0, 0.1 * b, 0.975 * b);
-                g.ell(hc, Vec3::new(0.095, 0.055, 0.06) * b, Vec3::new(-25.0, 0.0, 0.0), kb * 0.8, Some(c));
+                let it = g.ell(hc, Vec3::new(0.11, 0.06, 0.065) * b, Vec3::new(-25.0, 0.0, 0.0), kb * 0.8, Some(c));
+                it.pattern = Pattern::Noise { size: 0.03 * b, depth: 0.005 * b };
+                let it = g.cap(hc + Vec3::new(0.0, 0.01 * b, -0.02 * b), Vec3::new(0.0, 0.135 * b, 0.84 * b), 0.07 * b, 0.025 * b, kb, Some(c));
+                it.pattern = cloth_folds(0.035 * b, 0.008 * b);
             }
         }
         if let Some(c) = spec.mantle {
             let it = g.cone(Vec3::new(0.0, 0.02 * b, b + 0.03 * u), Vec3::new(0.0, 0.025 * b, 0.79 * b), neck_r + 0.035 * b, sw + 0.085 * b * wb.sqrt(), kb * 0.3, Some(c));
             it.shell = 0.02 * b;
             it.pattern = cloth_folds(0.05 * b, 0.01 * b);
-            it.trim = spec.trim.map(|t| (0.02 * b, t));
+            it.trim = spec.trim.map(|t| (0.02 * b * tw, t));
+            // Pointed back panel hanging from the mantle.
+            let edge = spec.trim.unwrap_or(shade(c, 0.7));
+            let (l, r, tip) = (Vec3::new(0.1 * b, 0.075 * b, 0.86 * b), Vec3::new(-0.1 * b, 0.075 * b, 0.86 * b), Vec3::new(0.0, 0.1 * b, 0.6 * b));
+            let it = g.push(SdfShape::Tri { a: g.w(l), b: g.w(r), c: g.w(tip), t: 0.02 * b, billow: -0.012 * b }, kb * 0.4, Some(edge));
+            it.dir = Some(-Vec3::Z);
+            let inset = |p: Vec3| p + (Vec3::new(0.0, 0.088 * b, 0.77 * b) - p) * 0.16;
+            let it = g.push(SdfShape::Tri { a: g.w(inset(l)), b: g.w(inset(r)), c: g.w(inset(tip)), t: 0.06 * b, billow: -0.012 * b }, 0.002 * b, Some(c));
+            it.paint = true;
         }
         marks.push(("chest", g.w(Vec3::new(0.0, -0.08 * b, 0.82 * b))));
         marks.push(("waist", g.w(Vec3::new(0.0, -0.085 * b, 0.665 * b))));
@@ -380,6 +424,15 @@ pub fn build_figure(spec: &FigureSpec) -> Result<FigureOut, String> {
     }
 
     // Head: features in head units, chin at the origin, facing -Y.
+    marks.push(("chin", g.w(Vec3::new(0.0, 0.0, bh))));
+    if !spec.draw_head {
+        if spec.runes {
+            for it in g.items.iter_mut() {
+                it.trim_runes = it.trim.is_some();
+            }
+        }
+        return Ok(FigureOut { items: g.items, marks });
+    }
     let pivot = Vec3::new(0.0, 0.05 * u, bh);
     let (tilt, turn) = (spec.head_tilt, spec.head_turn);
     let hp = |q: Vec3| -> Vec3 { (q * u - Vec3::new(0.0, 0.05 * u, 0.0)).rotate_x(-tilt.to_radians()).rotate_z(turn.to_radians()) + pivot };
@@ -455,6 +508,11 @@ pub fn build_figure(spec: &FigureSpec) -> Result<FigureOut, String> {
         }
     }
     marks.push(("head_top", g.w(hp(Vec3::new(0.0, 0.06, 1.0)))));
+    if spec.runes {
+        for it in g.items.iter_mut() {
+            it.trim_runes = it.trim.is_some();
+        }
+    }
     marks.push(("head", g.w(hp(Vec3::new(0.0, 0.0, 0.55)))));
     marks.push(("face", g.w(hp(Vec3::new(0.0, -0.45, 0.45)))));
     Ok(FigureOut { items: g.items, marks })

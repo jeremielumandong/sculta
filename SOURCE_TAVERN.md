@@ -24,3 +24,9 @@ separate program. All changes are released under the same license.
   prints landmark points for attaching props (`crates/sculta-core/src/figure.rs`); `("head", ...)` builds
   the head alone. New per-shape options `"shell",t` (hollow; caps/cones become open tubes), `"open",deg`
   (front wedge cut), `"trim",w,(r,g,b)` (hem and open-edge band) and the `"folds"` drapery pattern.
+- `sculpt` v5: `("spiral", p0, p1, R, r, turns[, phase])` helix tubes (staff wraps, vines, rope, twisted
+  horns); per-shape `"runes",1` embroiders a trim band (glyph rows, degrading to a stitch rhythm, a double
+  border, then solid trim as the cell grows). Figure keys `"bracers"`, `"runes"` and `"head",0` (leave the
+  head to a separate finer-cell `("head", ...)` part placed at the new `chin` landmark); boots get straps and
+  buckles, the cloak drapes over the upper arms and the hood falls in folds, and the mantle gets a pointed
+  back panel.

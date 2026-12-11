@@ -4087,6 +4087,7 @@ fn parse_sculpt_shapes(
         let mut shell = 0.0;
         let mut open = 0.0;
         let mut trim: Option<(f64, [f32; 4])> = None;
+        let mut trim_runes = false;
         let mut nums: Vec<f64> = Vec::new();
         let mut chain: Option<&Vec<Val>> = None;
         let mut j = 1;
@@ -4124,6 +4125,11 @@ fn parse_sculpt_shapes(
                     } else {
                         open = val.clamp(0.0, 179.0);
                     }
+                    j += 2;
+                    continue;
+                }
+                Val::Str(s) if s == "runes" => {
+                    trim_runes = parts.get(j + 1).ok_or(format!("{ictx}: \"runes\" needs 1 or 0"))?.as_num(&ictx)? > 0.0;
                     j += 2;
                     continue;
                 }
@@ -4169,7 +4175,7 @@ fn parse_sculpt_shapes(
         let v3 = |a: usize| Vec3::new(nums[a], nums[a + 1], nums[a + 2]);
         let rot_at = |a: usize| if nums.len() >= a + 3 { v3(a) } else { Vec3::ZERO };
         let mut push = |shape: SdfShape, k: f64| {
-            out.push(SdfItem { shape, subtract, k, color, color2, paint, pattern, dir, shell, open, trim })
+            out.push(SdfItem { shape, subtract, k, color, color2, paint, pattern, dir, shell, open, trim, trim_runes })
         };
         match kind {
             "ball" | "sphere" => {
@@ -4203,6 +4209,29 @@ fn parse_sculpt_shapes(
                 need(5, 8, "(x, y, z, R, r[, rotx, roty, rotz])")?;
                 push(SdfShape::Torus { c: v3(0), major: nums[3], minor: nums[4], rot: rot_at(5) }, k);
             }
+            "spiral" | "helix" => {
+                need(9, 10, "(x0, y0, z0, x1, y1, z1, R, r, turns[, phase_deg])")?;
+                let (a, b) = (v3(0), v3(3));
+                let (big_r, r, turns) = (nums[6], nums[7], nums[8]);
+                let phase = nums.get(9).copied().unwrap_or(0.0).to_radians();
+                let ax = b - a;
+                if ax.len() < 1e-9 || !(turns.abs() > 0.0) {
+                    return Err(format!("{ictx}: spiral needs two different end points and turns != 0"));
+                }
+                let au = ax.normalized();
+                let helper = if au.z.abs() < 0.9 { Vec3::Z } else { Vec3::X };
+                let e1 = au.cross(helper).normalized();
+                let e2 = au.cross(e1);
+                let n = ((turns.abs() * 18.0).ceil() as usize).clamp(6, 720);
+                let pt = |t: f64| {
+                    let th = phase + std::f64::consts::TAU * turns * t;
+                    a + ax * t + (e1 * th.cos() + e2 * th.sin()) * big_r
+                };
+                for si in 0..n {
+                    let (p0, p1) = (pt(si as f64 / n as f64), pt((si + 1) as f64 / n as f64));
+                    push(SdfShape::Capsule { a: p0, b: p1, ra: r, rb: r }, if si == 0 { k } else { 0.0 });
+                }
+            }
             "chain" => {
                 let pl = chain.ok_or(format!("{ictx}: chain expects a list of (x, y, z, r) points"))?;
                 if pl.len() < 2 || !nums.is_empty() {
@@ -4224,7 +4253,7 @@ fn parse_sculpt_shapes(
                 }
             }
             other => {
-                return Err(format!("{ictx}: unknown kind \"{other}\" (use ball, cap, cone, ell, box, torus, tri, chain, figure, head; prefix - to cut, ~ to paint)"));
+                return Err(format!("{ictx}: unknown kind \"{other}\" (use ball, cap, cone, ell, box, torus, tri, chain, spiral, figure, head; prefix - to cut, ~ to paint)"));
             }
         }
     }
@@ -4315,6 +4344,9 @@ fn parse_figure(parts: &[Val], head_only: bool, k_default: f64, ctx: &str) -> Re
             "head_turn" => spec.head_turn = v.as_num(ctx)?,
             "head_tilt" => spec.head_tilt = v.as_num(ctx)?,
             "hands" => spec.hand_scale = v.as_num(ctx)?.clamp(0.6, 2.0),
+            "head" => spec.draw_head = v.as_num(ctx)? > 0.0,
+            "bracers" => spec.bracers = Some(col()?),
+            "runes" => spec.runes = v.as_num(ctx)? > 0.0,
             o => return Err(format!("{ctx}: unknown figure option \"{o}\"")),
         }
         j += 2;
