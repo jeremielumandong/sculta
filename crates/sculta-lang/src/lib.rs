@@ -163,6 +163,7 @@ Prims (at=(x,y,z)|[...], z0=Z, rot=(rx,ry,rz)):
 box(sx,sy,sz) cyl(r,h,segs=32,axis=z) [6:k*60deg] cone(r0,r1,h,segs=32) sphere(r,segs=32,rings=) torus(R,r,segs=32,rings=) pipe(ro,ri,h)
 revolve([(r,z),...],segs=32) extrude2d([(x,y),...],z0,z1,holes=) loft([(z,[(x,y),...]),...],t=0) sheet([[(x,y,z),...],...],t=0.02,closed=false) gear(z,m=,h=,bore=)
 arc_tube(center=,rx=,rz=,start=-90,end=90,r=) tube([(x,y,z),...],r=) thread(r0,r1,pitch,turns) text3d("T",height=,depth=)
+sculpt([("ball",x,y,z,r) ("cap",x0,y0,z0,x1,y1,z1,r0,r1) ("ell",x,y,z,rx,ry,rz[,rot3]) ("box",x,y,z,sx,sy,sz,round[,rot3]) ("torus",x,y,z,R,r[,rot3]) ("chain",[(x,y,z,r),...]) ...],k=blend,cell=) smooth organic SDF; "-kind" cuts, "~kind" paints only; per shape: "k",v "c",(r,g,b) -> vertex colors (mat color=(1,1,1))
 Ops (| or op(m,...); add/cut take at=):
 add(b,at=) cut(b,at=) intersect(b) mirror(x|y|z) array(n,step) radial(n,r=,axis=z) shell(t,open_top=true) subsurf(levels=1,crease=false)
 bevel(edges,w,segs=1) [vertical|top_rim|bottom_rim|outer_rim|sharp|seam|between(a,b)|all] extrude(faces,d) inset(faces,amt,depth=0) [top|bottom|sides|all]
@@ -182,6 +183,7 @@ pub fn op_usage_hint(name: &str) -> Option<&'static str> {
         "tangents" => Some("tangents(mode=\"mikk\"|\"radial\", origin=(x,y,z), axis=z)"),
         "decal_anchor" | "anchor" => Some("decal_anchor(name, size=(w,h[,d]), at=(x,y,z), normal=(0,0,1), up=(0,1,0), mode=)"),
         "vcolor" | "bake_color" => Some("vcolor(color=(r,g,b), low=, high=, axis=z, sun=(x,y,z), shadow=, ambient=0.35, steps=0, ao=0, faces=, multiply=false)"),
+        "sculpt" => Some("sculpt([(\"ball\",x,y,z,r), (\"cap\",x0,y0,z0,x1,y1,z1,r0,r1), (\"ell\",x,y,z,rx,ry,rz), (\"box\",x,y,z,sx,sy,sz,round), (\"torus\",x,y,z,R,r), (\"chain\",[(x,y,z,r),...]), (\"-ball\",...), (\"~ell\",..., \"c\",(r,g,b))], k=blend, cell=0, smooth=1)"),
         "decimate" | "lod" => Some("decimate(ratio=0.5, faces=)"),
         "remesh" => Some("remesh(voxel_size=0.0)"),
         "bisect" => Some("bisect(normal=(0,0,1), offset=0.0, clear_inner=false)"),

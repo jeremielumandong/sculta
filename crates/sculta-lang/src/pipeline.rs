@@ -583,6 +583,7 @@ fn max_call_positional(name: &str) -> Option<usize> {
         "revolve" => 2,
         "arc_tube" => 7,
         "tube" => 3,
+        "sculpt" => 1,
         "extrude2d" => 3,
         "pipe" | "hollow_cyl" => 5,
         "loft" => 3,
@@ -686,6 +687,7 @@ const CALL_NAMES: &[&str] = &[
     "revolve",
     "arc_tube",
     "tube",
+    "sculpt",
     "extrude2d",
     "pipe",
     "hollow_cyl",
@@ -888,6 +890,7 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
         "revolve" => &["profile", "points", "pts", "segs", "segments", "rot", "rotate", "at", "center", "z0"],
         "arc_tube" => &["center", "at", "rx", "r_x", "rz", "r_z", "start", "start_deg", "a0", "end", "end_deg", "a1", "r", "tube_r", "radius", "segs", "segments", "arc_segs", "rot", "rotate", "z0"],
         "tube" => &["points", "pts", "r", "radius", "segs", "segments", "closed", "rot", "rotate", "at", "center", "z0"],
+        "sculpt" => &["shapes", "k", "blend", "cell", "res", "smooth", "rot", "rotate", "at", "center", "z0"],
         "extrude2d" => &["points", "pts", "z0", "z1", "holes", "rot", "rotate", "at", "center"],
         "pipe" | "hollow_cyl" => &["r_out", "ro", "outer", "r", "r_in", "ri", "inner", "h", "height", "len", "length", "segs", "segments", "axis", "rot", "rotate", "at", "center", "z0"],
         "loft" => &["sections", "profiles", "segs", "segments", "thickness", "t", "wall", "align", "exact", "rot", "rotate", "at", "center", "z0"],
@@ -2658,6 +2661,20 @@ impl<'a> Parser<'a> {
                 )
                 .map_err(|e| format!("{ctx}: {e}"))?
             }
+            "sculpt" => {
+                let shapes = kw
+                    .get("shapes")
+                    .or_else(|| pos.first())
+                    .ok_or(format!("{ctx}: missing shapes list"))?;
+                let num_kw = |names: &[&str], def: f64| -> Result<f64, String> {
+                    names.iter().find_map(|n| kw.get(*n)).map(|v| v.as_num(&ctx)).transpose().map(|v| v.unwrap_or(def))
+                };
+                let k = num_kw(&["k", "blend"], 0.0)?;
+                let cell = num_kw(&["cell", "res"], 0.0)?;
+                let smooth = whole_count(num_kw(&["smooth"], 1.0)?, &ctx)?;
+                let items = parse_sculpt_shapes(shapes, k, &ctx)?;
+                sculta_core::sdf::sculpt_mesh(&items, cell, smooth.min(8), op_id).map_err(|e| format!("{ctx}: {e}"))?
+            }
             "tube" => {
                 let pts = kw
                     .get("points")
@@ -4013,6 +4030,110 @@ impl<'a> Parser<'a> {
 
 pub fn eval_pipe(scene: &mut Scene, src: &str) -> Result<(), String> {
     eval_pipe_typed(scene, src).map_err(|e| e.to_string())
+}
+
+/// Parse `sculpt` shape tuples: `("ball"|"cap"|"ell"|"box"|"torus"|"chain", ...)`; `-` cuts, `~` paints.
+fn parse_sculpt_shapes(v: &Val, k_default: f64, ctx: &str) -> Result<Vec<sculta_core::sdf::SdfItem>, String> {
+    use sculta_core::sdf::{SdfItem, SdfShape};
+    let Val::List(list) = v else {
+        return Err(format!("{ctx}: sculpt expects a list of shape tuples like (\"ball\", x, y, z, r)"));
+    };
+    let mut out = Vec::with_capacity(list.len());
+    for (i, item) in list.iter().enumerate() {
+        let ictx = format!("{ctx}: shape {i}");
+        let Val::List(parts) = item else {
+            return Err(format!("{ictx}: expected a tuple like (\"ball\", x, y, z, r)"));
+        };
+        let Some(Val::Str(kind_raw)) = parts.first() else {
+            return Err(format!("{ictx}: first element must be a kind string (ball, cap, ell, box, torus, chain; prefix - to cut, ~ to paint)"));
+        };
+        let subtract = kind_raw.starts_with('-');
+        let paint = kind_raw.starts_with('~');
+        let kind = kind_raw.trim_start_matches(['-', '~']);
+        let mut k = if paint { 0.0 } else { k_default };
+        let mut color: Option<[f32; 4]> = None;
+        let mut nums: Vec<f64> = Vec::new();
+        let mut chain: Option<&Vec<Val>> = None;
+        let mut j = 1;
+        while j < parts.len() {
+            match &parts[j] {
+                Val::Str(s) if s == "k" => {
+                    k = parts.get(j + 1).ok_or(format!("{ictx}: \"k\" needs a value"))?.as_num(&ictx)?;
+                    j += 2;
+                    continue;
+                }
+                Val::Str(s) if s == "c" || s == "color" => {
+                    color = Some(parts.get(j + 1).ok_or(format!("{ictx}: \"c\" needs an (r, g, b) color"))?.as_rgba(&ictx)?);
+                    j += 2;
+                    continue;
+                }
+                Val::List(l) if kind == "chain" && chain.is_none() => chain = Some(l),
+                other => nums.push(other.as_num(&ictx)?),
+            }
+            j += 1;
+        }
+        if paint && color.is_none() {
+            return Err(format!("{ictx}: paint shape ~{kind} needs a color: (\"~{kind}\", ..., \"c\", (r, g, b))"));
+        }
+        let need = |lo: usize, hi: usize, form: &str| -> Result<(), String> {
+            if nums.len() < lo || nums.len() > hi {
+                Err(format!("{ictx}: {kind} expects {form} (got {} numbers)", nums.len()))
+            } else {
+                Ok(())
+            }
+        };
+        let v3 = |a: usize| Vec3::new(nums[a], nums[a + 1], nums[a + 2]);
+        let rot_at = |a: usize| if nums.len() >= a + 3 { v3(a) } else { Vec3::ZERO };
+        let mut push = |shape: SdfShape, k: f64| out.push(SdfItem { shape, subtract, k, color, paint });
+        match kind {
+            "ball" | "sphere" => {
+                need(4, 4, "(x, y, z, r)")?;
+                push(SdfShape::Ball { c: v3(0), r: nums[3] }, k);
+            }
+            "cap" | "capsule" | "limb" => {
+                need(7, 8, "(x0, y0, z0, x1, y1, z1, r0[, r1])")?;
+                let rb = if nums.len() == 8 { nums[7] } else { nums[6] };
+                push(SdfShape::Capsule { a: v3(0), b: v3(3), ra: nums[6], rb }, k);
+            }
+            "ell" | "ellipsoid" | "egg" => {
+                need(6, 9, "(x, y, z, rx, ry, rz[, rotx, roty, rotz])")?;
+                push(SdfShape::Ellipsoid { c: v3(0), r: v3(3), rot: rot_at(6) }, k);
+            }
+            "box" | "rbox" => {
+                need(6, 10, "(x, y, z, sx, sy, sz[, round[, rotx, roty, rotz]])")?;
+                let round = nums.get(6).copied().unwrap_or(0.0);
+                push(SdfShape::RoundBox { c: v3(0), half: v3(3) * 0.5, round, rot: rot_at(7) }, k);
+            }
+            "torus" | "ring" => {
+                need(5, 8, "(x, y, z, R, r[, rotx, roty, rotz])")?;
+                push(SdfShape::Torus { c: v3(0), major: nums[3], minor: nums[4], rot: rot_at(5) }, k);
+            }
+            "chain" => {
+                let pl = chain.ok_or(format!("{ictx}: chain expects a list of (x, y, z, r) points"))?;
+                if pl.len() < 2 || !nums.is_empty() {
+                    return Err(format!("{ictx}: chain expects one list of at least 2 (x, y, z, r) points"));
+                }
+                let mut prev: Option<(Vec3, f64)> = None;
+                for (pi, pv) in pl.iter().enumerate() {
+                    let c = match pv {
+                        Val::List(c) if c.len() == 4 => c,
+                        _ => return Err(format!("{ictx}: chain point {pi} must be (x, y, z, r)")),
+                    };
+                    let p = Vec3::new(c[0].as_num(&ictx)?, c[1].as_num(&ictx)?, c[2].as_num(&ictx)?);
+                    let r = c[3].as_num(&ictx)?;
+                    if let Some((pp, pr)) = prev {
+                        // Consecutive round cones share their joint sphere, so only the first segment blends.
+                        push(SdfShape::Capsule { a: pp, b: p, ra: pr, rb: r }, if pi == 1 { k } else { 0.0 });
+                    }
+                    prev = Some((p, r));
+                }
+            }
+            other => {
+                return Err(format!("{ictx}: unknown kind \"{other}\" (use ball, cap, ell, box, torus, chain; prefix - to cut, ~ to paint)"));
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn parse_dir_vec(v: &Val, ctx: &str) -> Result<Vec3, String> {
