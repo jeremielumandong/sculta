@@ -163,7 +163,7 @@ Prims (at=(x,y,z)|[...], z0=Z, rot=(rx,ry,rz)):
 box(sx,sy,sz) cyl(r,h,segs=32,axis=z) [6:k*60deg] cone(r0,r1,h,segs=32) sphere(r,segs=32,rings=) torus(R,r,segs=32,rings=) pipe(ro,ri,h)
 revolve([(r,z),...],segs=32) extrude2d([(x,y),...],z0,z1,holes=) loft([(z,[(x,y),...]),...],t=0) sheet([[(x,y,z),...],...],t=0.02,closed=false) gear(z,m=,h=,bore=)
 arc_tube(center=,rx=,rz=,start=-90,end=90,r=) tube([(x,y,z),...],r=) thread(r0,r1,pitch,turns) text3d("T",height=,depth=)
-sculpt([("ball",x,y,z,r) ("cap",x0,y0,z0,x1,y1,z1,r0,r1) ("cone",x0,y0,z0,x1,y1,z1,r0[,r1=0]) ("ell",x,y,z,rx,ry,rz[,rot3]) ("box",x,y,z,sx,sy,sz,round[,rot3]) ("torus",x,y,z,R,r[,rot3]) ("tri",p0,p1,p2,t) ("chain",[(x,y,z,r),...]) ...],k=,cell=,cavity=,ridge=,mottle=(size,amt)) organic SDF; "-kind" cuts, "~kind" paints; per shape: "k",v "c",(r,g,b) "c2",(r,g,b) gradient "billow",v "scales"|"bricks"|"noise",size,depth
+sculpt([("ball",x,y,z,r) ("cap",x0,y0,z0,x1,y1,z1,r0,r1) ("cone",x0,y0,z0,x1,y1,z1,r0[,r1=0]) ("ell",x,y,z,rx,ry,rz[,rot3]) ("box",x,y,z,sx,sy,sz,round[,rot3]) ("torus",x,y,z,R,r[,rot3]) ("tri",p0,p1,p2,t) ("chain",[(x,y,z,r),...]) ...],k=,cell=,cavity=,ridge=,mottle=(size,amt)) organic SDF; "-kind" cuts, "~kind" paints; per shape: "k",v "c",(r,g,b) "c2",(r,g,b) gradient "billow",v "scales"|"plates"|"veins"|"bricks"|"noise",size,depth "dir",(x,y,z)
 Ops (| or op(m,...); add/cut take at=):
 add(b,at=) cut(b,at=) intersect(b) mirror(x|y|z) array(n,step) radial(n,r=,axis=z) shell(t,open_top=true) subsurf(levels=1,crease=false)
 bevel(edges,w,segs=1) [vertical|top_rim|bottom_rim|outer_rim|sharp|seam|between(a,b)|all] extrude(faces,d) inset(faces,amt,depth=0) [top|bottom|sides|all]

@@ -14,3 +14,7 @@ separate program. All changes are released under the same license.
   shapes; per-shape surface patterns `"scales"`, `"bricks"`, `"noise"` that relieve the surface and
   darken their grooves; gradient paint `"c2"`; whole-model `cavity=`, `ridge=`, `mottle=` shading;
   `faces=` budget (coarsens the cell to fit) and `smooth=` (default 0).
+- `sculpt` v3: directional patterns `"plates"` (overlapping roof-tile scales; on capsules and cones
+  the rows run along the axis and wrap around it) and `"veins"` (branching ridges stretched along
+  the direction, for wing membranes and leaves); per-shape `"dir",(x,y,z)` sets the pattern
+  direction (defaults to the shape's axis).

@@ -31,13 +31,21 @@ pub enum Pattern {
     Bricks { size: f64, depth: f64 },
     /// Fractal value noise: bark, skin wrinkles, rough stone.
     Noise { size: f64, depth: f64 },
+    /// Overlapping roof-tile scales in staggered rows; each rises toward its free edge along the shape direction.
+    Plates { size: f64, depth: f64 },
+    /// Raised dark vein network, stretched along the shape direction (wing membranes, leaves).
+    Veins { size: f64, depth: f64 },
 }
 
 impl Pattern {
     fn depth(&self) -> f64 {
         match *self {
             Pattern::None => 0.0,
-            Pattern::Scales { depth, .. } | Pattern::Bricks { depth, .. } | Pattern::Noise { depth, .. } => {
+            Pattern::Scales { depth, .. }
+            | Pattern::Bricks { depth, .. }
+            | Pattern::Noise { depth, .. }
+            | Pattern::Plates { depth, .. }
+            | Pattern::Veins { depth, .. } => {
                 depth.abs()
             }
         }
@@ -57,11 +65,13 @@ pub struct SdfItem {
     /// Paint-only: colors vertices inside the shape without changing geometry.
     pub paint: bool,
     pub pattern: Pattern,
+    /// Pattern direction (world space); `None` uses the shape axis for caps/cones/chains, else +Y (toward the tail).
+    pub dir: Option<Vec3>,
 }
 
 impl SdfItem {
     pub fn new(shape: SdfShape) -> Self {
-        Self { shape, subtract: false, k: 0.0, color: None, color2: None, paint: false, pattern: Pattern::None }
+        Self { shape, subtract: false, k: 0.0, color: None, color2: None, paint: false, pattern: Pattern::None, dir: None }
     }
 }
 
@@ -80,6 +90,10 @@ pub struct SculptShade {
 
 struct Prepared {
     item: SdfItem,
+    /// Pattern direction in the shape's local frame (unit).
+    pdir: Vec3,
+    /// Shape is a limb around `pdir` (caps, cones): patterns wrap by angle.
+    radial: bool,
     inv_rot: Option<[[f64; 3]; 3]>,
     origin: Vec3,
     lo: Vec3,
@@ -233,46 +247,101 @@ fn fbm(p: Vec3) -> f64 {
     sum / 0.875
 }
 
+/// Distance (in cell units) from `s` to the nearest Voronoi cell border, and squared distance to its own site.
+fn voronoi_edge(s: Vec3) -> (f64, f64) {
+    let (cx, cy, cz) = (s.x.floor() as i64, s.y.floor() as i64, s.z.floor() as i64);
+    let mut f1 = f64::INFINITY;
+    let mut c1 = Vec3::ZERO;
+    let mut feats = [Vec3::ZERO; 27];
+    let mut n = 0;
+    for dz in -1..=1 {
+        for dy in -1..=1 {
+            for dx in -1..=1 {
+                let (gx, gy, gz) = (cx + dx, cy + dy, cz + dz);
+                let f = Vec3::new(
+                    gx as f64 + 0.15 + 0.7 * hash01(gx, gy, gz, 1),
+                    gy as f64 + 0.15 + 0.7 * hash01(gx, gy, gz, 2),
+                    gz as f64 + 0.15 + 0.7 * hash01(gx, gy, gz, 3),
+                );
+                feats[n] = f;
+                n += 1;
+                let d = (s - f).len_sq();
+                if d < f1 {
+                    f1 = d;
+                    c1 = f;
+                }
+            }
+        }
+    }
+    let mut edge = f64::INFINITY;
+    for &f in &feats[..n] {
+        let dir = f - c1;
+        let l = dir.len();
+        if l > 1e-9 {
+            edge = edge.min(((c1 + f) * 0.5 - s).dot(dir / l));
+        }
+    }
+    (edge, f1)
+}
+
+/// Frame around `d` whose second axis points as close to +Z (up) as possible.
+fn frame_up(d: Vec3) -> (Vec3, Vec3) {
+    let up = if d.z.abs() < 0.95 { Vec3::Z } else { Vec3::Y };
+    let e2 = (up - d * up.dot(d)).normalized();
+    (e2.cross(d).normalized(), e2)
+}
+
+/// Orthonormal frame (d, e1, e2) around a unit direction.
+fn frame(d: Vec3) -> (Vec3, Vec3) {
+    let helper = if d.z.abs() < 0.9 { Vec3::Z } else { Vec3::X };
+    let e1 = d.cross(helper).normalized();
+    (e1, d.cross(e1))
+}
+
 /// Relief offset (positive raises the surface) and groove amount 0..1 for coloring.
-fn pattern_eval(pat: Pattern, q: Vec3) -> (f64, f64) {
+fn pattern_eval(pat: Pattern, q: Vec3, dir: Vec3, radial: bool) -> (f64, f64) {
     match pat {
+        Pattern::Plates { size, depth } => {
+            let s = size.max(1e-6);
+            let (e1, e2) = frame_up(dir);
+            let u = q.dot(dir) / s;
+            let row = u.floor();
+            // Staggered rows: odd rows shift half a scale sideways.
+            let off = if (row as i64).rem_euclid(2) == 1 { 0.5 } else { 0.0 };
+            let (x, y) = (q.dot(e1), q.dot(e2));
+            let r2 = if radial {
+                // Around a limb: columns by arc length, so scales wrap evenly; the seam sits underneath.
+                let rho = (x * x + y * y).sqrt();
+                let v = x.atan2(y) * rho / s + off;
+                let dv = v - v.round();
+                dv * dv * 3.0
+            } else {
+                let (v, w) = (x / s + off, y / s + off);
+                let (dv, dw) = (v - v.round(), w - w.round());
+                (dv * dv + dw * dw) * 2.0
+            };
+            // Rounded tongues: the free edge curves back toward the column center.
+            let tf = ((u - row) + 0.45 * r2.min(1.0)).rem_euclid(1.0);
+            // Ramp up toward the free edge, then a short slope down under the next scale.
+            let rise = if tf < 0.86 { (tf / 0.86).powf(0.8) } else { (1.0 - tf) / 0.14 };
+            let side = ((r2.sqrt() - 0.85) / 0.2).clamp(0.0, 1.0);
+            let under = 1.0 - (tf / 0.2).clamp(0.0, 1.0);
+            let h = depth * (rise * (1.0 - 0.2 * r2.min(1.0)) - 1.0 - 0.35 * side);
+            (h, (under * 0.85).max(side * 0.5))
+        }
+        Pattern::Veins { size, depth } => {
+            let (e1, e2) = frame(dir);
+            let s = size.max(1e-6);
+            // Cells stretched 3x along the direction give veins that flow outward.
+            let st = Vec3::new(q.dot(dir) / (s * 3.0), q.dot(e1) / s, q.dot(e2) / s);
+            let (edge, _) = voronoi_edge(st);
+            let vein = 1.0 - (edge / 0.05).clamp(0.0, 1.0);
+            let vein = vein * vein * (3.0 - 2.0 * vein);
+            (depth * vein, vein)
+        }
         Pattern::None => (0.0, 0.0),
         Pattern::Scales { size, depth } => {
-            let s = q / size.max(1e-6);
-            let (cx, cy, cz) = (s.x.floor() as i64, s.y.floor() as i64, s.z.floor() as i64);
-            let mut f1 = f64::INFINITY;
-            let mut c1 = Vec3::ZERO;
-            let mut feats = [Vec3::ZERO; 27];
-            let mut n = 0;
-            for dz in -1..=1 {
-                for dy in -1..=1 {
-                    for dx in -1..=1 {
-                        let (gx, gy, gz) = (cx + dx, cy + dy, cz + dz);
-                        let f = Vec3::new(
-                            gx as f64 + 0.15 + 0.7 * hash01(gx, gy, gz, 1),
-                            gy as f64 + 0.15 + 0.7 * hash01(gx, gy, gz, 2),
-                            gz as f64 + 0.15 + 0.7 * hash01(gx, gy, gz, 3),
-                        );
-                        feats[n] = f;
-                        n += 1;
-                        let d = (s - f).len_sq();
-                        if d < f1 {
-                            f1 = d;
-                            c1 = f;
-                        }
-                    }
-                }
-            }
-            // Distance to the nearest cell border (bisector plane), in cell units.
-            let mut edge = f64::INFINITY;
-            for &f in &feats[..n] {
-                let dir = f - c1;
-                let l = dir.len();
-                if l < 1e-9 {
-                    continue;
-                }
-                edge = edge.min(((c1 + f) * 0.5 - s).dot(dir / l));
-            }
+            let (edge, f1) = voronoi_edge(q / size.max(1e-6));
             let plate = (edge / 0.22).clamp(0.0, 1.0);
             let plate = plate * plate * (3.0 - 2.0 * plate);
             let dome = 1.0 - 0.35 * f1.min(1.0);
@@ -349,7 +418,7 @@ impl Prepared {
         if depth == 0.0 || d.abs() > depth * 3.0 {
             return d;
         }
-        d - pattern_eval(self.item.pattern, self.local(p)).0
+        d - pattern_eval(self.item.pattern, self.local(p), self.pdir, self.radial).0
     }
 
     /// Gradient parameter 0..1 for two-color paint.
@@ -436,7 +505,18 @@ fn prepare(items: &[SdfItem]) -> Result<Vec<Prepared>, String> {
         };
         let (a, b) = shape_bounds(&it.shape);
         let pad = Vec3::splat(it.k.max(0.0) * 1.5 + it.pattern.depth() * 1.5);
-        out.push(Prepared { item: it.clone(), inv_rot, origin, lo: a - pad, hi: b + pad });
+        let axis = match it.shape {
+            SdfShape::Capsule { a, b, .. } | SdfShape::Cone { a, b, .. } => Some(b - a),
+            SdfShape::Tri { a, b, c, .. } => Some((b + c) * 0.5 - a),
+            _ => None,
+        };
+        let world_dir = it.dir.or(axis).filter(|d| d.len() > 1e-9).unwrap_or(Vec3::Y).normalized();
+        let pdir = match &inv_rot {
+            Some(m) => world_dir.mul_mat3(m),
+            None => world_dir,
+        };
+        let radial = matches!(it.shape, SdfShape::Capsule { .. } | SdfShape::Cone { .. }) && it.dir.is_none();
+        out.push(Prepared { item: it.clone(), pdir, radial, inv_rot, origin, lo: a - pad, hi: b + pad });
     }
     Ok(out)
 }
@@ -883,7 +963,7 @@ fn paint_vertices(out: &mut PolyMesh, grid: &Grid, prep: &[Prepared], shade: Scu
                 continue;
             }
             let d = pr.dist(p);
-            let g = if it.pattern != Pattern::None { pattern_eval(it.pattern, pr.local(p)).1 } else { 0.0 };
+            let g = if it.pattern != Pattern::None { pattern_eval(it.pattern, pr.local(p), pr.pdir, pr.radial).1 } else { 0.0 };
             if it.subtract {
                 let w = (0.5 + 0.5 * (-d - f) / k).clamp(0.0, 1.0);
                 if let Some(c) = item_color(pr, p) {
@@ -1025,6 +1105,17 @@ mod tests {
                 },
                 0.1,
             ),
+            SdfItem {
+                pattern: Pattern::Plates { size: 0.12, depth: 0.025 },
+                ..item(SdfShape::Capsule { a: Vec3::new(0.8, 0.0, 0.0), b: Vec3::new(1.8, 0.2, 0.3), ra: 0.3, rb: 0.15 }, 0.1)
+            },
+            SdfItem {
+                pattern: Pattern::Veins { size: 0.2, depth: 0.02 },
+                ..item(
+                    SdfShape::Tri { a: Vec3::new(0.0, -0.3, 0.3), b: Vec3::new(-1.5, -1.2, 0.8), c: Vec3::new(0.5, -1.6, 0.6), t: 0.05, billow: 0.1 },
+                    0.1,
+                )
+            },
             SdfItem {
                 pattern: Pattern::Bricks { size: 0.12, depth: 0.02 },
                 ..item(

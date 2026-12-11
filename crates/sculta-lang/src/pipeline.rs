@@ -4066,6 +4066,7 @@ fn parse_sculpt_shapes(v: &Val, k_default: f64, ctx: &str) -> Result<Vec<sculta_
         let mut color2: Option<[f32; 4]> = None;
         let mut billow = 0.0;
         let mut pattern = Pattern::None;
+        let mut dir: Option<Vec3> = None;
         let mut nums: Vec<f64> = Vec::new();
         let mut chain: Option<&Vec<Val>> = None;
         let mut j = 1;
@@ -4091,7 +4092,12 @@ fn parse_sculpt_shapes(v: &Val, k_default: f64, ctx: &str) -> Result<Vec<sculta_
                     j += 2;
                     continue;
                 }
-                Val::Str(s) if s == "scales" || s == "bricks" || s == "noise" => {
+                Val::Str(s) if s == "dir" => {
+                    dir = Some(parts.get(j + 1).ok_or(format!("{ictx}: \"dir\" needs an (x, y, z) direction"))?.as_vec3(&ictx)?);
+                    j += 2;
+                    continue;
+                }
+                Val::Str(s) if matches!(s.as_str(), "scales" | "plates" | "veins" | "bricks" | "noise") => {
                     let size = parts.get(j + 1).ok_or(format!("{ictx}: \"{s}\" needs size, depth"))?.as_num(&ictx)?;
                     let depth = parts.get(j + 2).ok_or(format!("{ictx}: \"{s}\" needs size, depth"))?.as_num(&ictx)?;
                     if !(size > 0.0) {
@@ -4099,6 +4105,8 @@ fn parse_sculpt_shapes(v: &Val, k_default: f64, ctx: &str) -> Result<Vec<sculta_
                     }
                     pattern = match s.as_str() {
                         "scales" => Pattern::Scales { size, depth },
+                        "plates" => Pattern::Plates { size, depth },
+                        "veins" => Pattern::Veins { size, depth },
                         "bricks" => Pattern::Bricks { size, depth },
                         _ => Pattern::Noise { size, depth },
                     };
@@ -4122,7 +4130,7 @@ fn parse_sculpt_shapes(v: &Val, k_default: f64, ctx: &str) -> Result<Vec<sculta_
         };
         let v3 = |a: usize| Vec3::new(nums[a], nums[a + 1], nums[a + 2]);
         let rot_at = |a: usize| if nums.len() >= a + 3 { v3(a) } else { Vec3::ZERO };
-        let mut push = |shape: SdfShape, k: f64| out.push(SdfItem { shape, subtract, k, color, color2, paint, pattern });
+        let mut push = |shape: SdfShape, k: f64| out.push(SdfItem { shape, subtract, k, color, color2, paint, pattern, dir });
         match kind {
             "ball" | "sphere" => {
                 need(4, 4, "(x, y, z, r)")?;
