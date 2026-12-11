@@ -35,6 +35,8 @@ pub enum Pattern {
     Plates { size: f64, depth: f64 },
     /// Raised dark vein network, stretched along the shape direction (wing membranes, leaves).
     Veins { size: f64, depth: f64 },
+    /// Cloth drapery: ridges running along the shape direction that deepen toward its far end (robes, cloaks, hair strands).
+    Folds { size: f64, depth: f64 },
 }
 
 impl Pattern {
@@ -45,7 +47,8 @@ impl Pattern {
             | Pattern::Bricks { depth, .. }
             | Pattern::Noise { depth, .. }
             | Pattern::Plates { depth, .. }
-            | Pattern::Veins { depth, .. } => {
+            | Pattern::Veins { depth, .. }
+            | Pattern::Folds { depth, .. } => {
                 depth.abs()
             }
         }
@@ -67,11 +70,29 @@ pub struct SdfItem {
     pub pattern: Pattern,
     /// Pattern direction (world space); `None` uses the shape axis for caps/cones/chains, else +Y (toward the tail).
     pub dir: Option<Vec3>,
+    /// Hollow skin of this thickness inside the surface; caps and cones become open-ended tubes (garments, sleeves).
+    pub shell: f64,
+    /// Caps/cones: removes a front (-Y) wedge of this half-angle in degrees (open cloaks and robes).
+    pub open: f64,
+    /// Caps/cones: band of (width, color) painted along the far end and the open edges (hems, gold trim).
+    pub trim: Option<(f64, [f32; 4])>,
 }
 
 impl SdfItem {
     pub fn new(shape: SdfShape) -> Self {
-        Self { shape, subtract: false, k: 0.0, color: None, color2: None, paint: false, pattern: Pattern::None, dir: None }
+        Self {
+            shape,
+            subtract: false,
+            k: 0.0,
+            color: None,
+            color2: None,
+            paint: false,
+            pattern: Pattern::None,
+            dir: None,
+            shell: 0.0,
+            open: 0.0,
+            trim: None,
+        }
     }
 }
 
@@ -94,10 +115,23 @@ struct Prepared {
     pdir: Vec3,
     /// Shape is a limb around `pdir` (caps, cones): patterns wrap by angle.
     radial: bool,
+    /// Caps/cones: start, unit axis, length, radii, and the front/side directions for `open`.
+    axis: Option<Axis>,
     inv_rot: Option<[[f64; 3]; 3]>,
     origin: Vec3,
     lo: Vec3,
     hi: Vec3,
+}
+
+#[derive(Clone, Copy)]
+struct Axis {
+    a: Vec3,
+    u: Vec3,
+    len: f64,
+    ra: f64,
+    rb: f64,
+    front: Vec3,
+    side: Vec3,
 }
 
 fn transpose(m: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
@@ -299,8 +333,26 @@ fn frame(d: Vec3) -> (Vec3, Vec3) {
 }
 
 /// Relief offset (positive raises the surface) and groove amount 0..1 for coloring.
-fn pattern_eval(pat: Pattern, q: Vec3, dir: Vec3, radial: bool) -> (f64, f64) {
+fn pattern_eval(pat: Pattern, q: Vec3, dir: Vec3, radial: bool, span: f64, seam_front: bool) -> (f64, f64) {
     match pat {
+        Pattern::Folds { size, depth } => {
+            let s = size.max(1e-6);
+            let u = q.dot(dir);
+            let (e1, e2) = frame_up(dir);
+            let (x, y) = (q.dot(e1), q.dot(e2));
+            let across = if radial {
+                // Vertical garments hide the phase seam at the back (or in the front opening); limbs put it underneath.
+                let ang = if dir.z.abs() >= 0.95 && !seam_front { x.atan2(-y) } else { x.atan2(y) };
+                ang * (x * x + y * y).sqrt()
+            } else {
+                x
+            };
+            let wob = 0.35 * value_noise(Vec3::new(across / s * 0.5, u / (s * 3.0), 3.7));
+            let c = 0.5 + 0.5 * ((across / s + wob) * std::f64::consts::TAU).cos();
+            let ramp = if span > 0.0 { (0.3 + 0.7 * u / span).clamp(0.3, 1.0) } else { 1.0 };
+            let prof = c.powf(0.6);
+            (depth * ramp * (prof - 1.0), (1.0 - prof) * ramp)
+        }
         Pattern::Plates { size, depth } => {
             let s = size.max(1e-6);
             let (e1, e2) = frame_up(dir);
@@ -380,7 +432,51 @@ impl Prepared {
         p.x >= self.lo.x && p.y >= self.lo.y && p.z >= self.lo.z && p.x <= self.hi.x && p.y <= self.hi.y && p.z <= self.hi.z
     }
 
+    /// Distance after `shell` and `open`, before surface relief.
     fn base_dist(&self, p: Vec3) -> f64 {
+        self.shaped(p, self.raw_dist(p))
+    }
+
+    fn shaped(&self, p: Vec3, d: f64) -> f64 {
+        let mut d = d;
+        let t = self.item.shell;
+        if t > 0.0 {
+            d = (d + t * 0.5).abs() - t * 0.5;
+            if let Some(ax) = self.axis {
+                let u = (p - ax.a).dot(ax.u);
+                d = d.max(-u).max(u - ax.len);
+            }
+        }
+        if self.item.open > 0.0 {
+            if let Some(w) = self.wedge(p) {
+                d = d.max(-w);
+            }
+        }
+        d
+    }
+
+    /// Signed distance to the removed front wedge (negative inside it).
+    fn wedge(&self, p: Vec3) -> Option<f64> {
+        let ax = self.axis?;
+        let r = p - ax.a;
+        let (px, py) = (r.dot(ax.side).abs(), r.dot(ax.front));
+        let (s, c) = self.item.open.clamp(0.0, 179.0).to_radians().sin_cos();
+        let t = (px * s + py * c).max(0.0);
+        let m = ((px - s * t).powi(2) + (py - c * t).powi(2)).sqrt();
+        Some(if c * px - s * py < 0.0 { -m } else { m })
+    }
+
+    fn raw_dist(&self, p: Vec3) -> f64 {
+        if self.item.shell > 0.0 {
+            if let Some(ax) = self.axis {
+                // Lateral surface only; the slab clip in `shaped` leaves both ends open.
+                let r = p - ax.a;
+                let u = r.dot(ax.u);
+                let rho = (r - ax.u * u).len();
+                let slope = (ax.rb - ax.ra) / ax.len.max(1e-12);
+                return (rho - (ax.ra + slope * u)) / (1.0 + slope * slope).sqrt();
+            }
+        }
         match self.item.shape {
             SdfShape::Ball { c, r } => (p - c).len() - r,
             SdfShape::Capsule { a, b, ra, rb } => round_cone(p, a, b, ra, rb),
@@ -413,12 +509,17 @@ impl Prepared {
 
     /// Distance including surface relief; relief only applies near the surface so far values stay sane.
     fn dist(&self, p: Vec3) -> f64 {
-        let d = self.base_dist(p);
+        let d = self.raw_dist(p);
         let depth = self.item.pattern.depth();
-        if depth == 0.0 || d.abs() > depth * 3.0 {
-            return d;
+        if depth == 0.0 || d.abs() > depth * 3.0 + self.item.shell {
+            return self.shaped(p, d);
         }
-        d - pattern_eval(self.item.pattern, self.local(p), self.pdir, self.radial).0
+        self.shaped(p, d - self.relief(p).0)
+    }
+
+    fn relief(&self, p: Vec3) -> (f64, f64) {
+        let span = self.axis.map_or(0.0, |a| a.len);
+        pattern_eval(self.item.pattern, self.local(p), self.pdir, self.radial, span, self.item.open > 0.0)
     }
 
     /// Gradient parameter 0..1 for two-color paint.
@@ -516,7 +617,16 @@ fn prepare(items: &[SdfItem]) -> Result<Vec<Prepared>, String> {
             None => world_dir,
         };
         let radial = matches!(it.shape, SdfShape::Capsule { .. } | SdfShape::Cone { .. }) && it.dir.is_none();
-        out.push(Prepared { item: it.clone(), pdir, radial, inv_rot, origin, lo: a - pad, hi: b + pad });
+        let axis = match it.shape {
+            SdfShape::Capsule { a, b, ra, rb } | SdfShape::Cone { a, b, ra, rb } if (b - a).len() > 1e-9 => {
+                let u = (b - a).normalized();
+                let f0 = -Vec3::Y - u * (-Vec3::Y).dot(u);
+                let front = if f0.len() > 1e-6 { f0.normalized() } else { (Vec3::Z - u * Vec3::Z.dot(u)).normalized() };
+                Some(Axis { a, u, len: (b - a).len(), ra, rb, front, side: u.cross(front) })
+            }
+            _ => None,
+        };
+        out.push(Prepared { item: it.clone(), pdir, radial, axis, inv_rot, origin, lo: a - pad, hi: b + pad });
     }
     Ok(out)
 }
@@ -782,6 +892,9 @@ pub fn sculpt_mesh(
         let grid = loop {
             // Membranes thinner than ~2 cells would be missed by the grid and come out perforated.
             for (pr, it) in prep.iter_mut().zip(items) {
+                if it.shell > 0.0 {
+                    pr.item.shell = it.shell.max(2.2 * h * jitter);
+                }
                 if let (SdfShape::Tri { t, .. }, SdfShape::Tri { t: t0, .. }) = (&mut pr.item.shape, &it.shape) {
                     *t = t0.max(2.2 * h * jitter);
                     let (a, b) = shape_bounds(&pr.item.shape);
@@ -913,6 +1026,17 @@ fn mix4(a: [f32; 4], b: [f32; 4], t: f64) -> [f32; 4] {
 
 fn item_color(pr: &Prepared, p: Vec3) -> Option<[f32; 4]> {
     let c = pr.item.color?;
+    if let (Some((w, tc)), Some(ax)) = (pr.item.trim, pr.axis) {
+        let mut edge = ax.len - (p - ax.a).dot(ax.u);
+        if pr.item.open > 0.0 {
+            if let Some(wd) = pr.wedge(p) {
+                edge = edge.min(wd.abs());
+            }
+        }
+        if edge < w {
+            return Some(tc);
+        }
+    }
     Some(match pr.item.color2 {
         Some(c2) => mix4(c, c2, pr.grad_t(p)),
         None => c,
@@ -954,7 +1078,8 @@ fn paint_vertices(out: &mut PolyMesh, grid: &Grid, prep: &[Prepared], shade: Scu
                 continue;
             }
             let it = &pr.item;
-            let k = it.k.max(h * 0.5);
+            // Thin shells keep their own color instead of picking up whatever lies just beneath.
+            let k = if it.shell > 0.0 { it.k.min(it.shell * 0.5) } else { it.k }.max(h * 0.5);
             if it.paint {
                 if let Some(c) = item_color(pr, p) {
                     let w = (0.5 - 0.5 * pr.base_dist(p) / k).clamp(0.0, 1.0);
@@ -963,7 +1088,7 @@ fn paint_vertices(out: &mut PolyMesh, grid: &Grid, prep: &[Prepared], shade: Scu
                 continue;
             }
             let d = pr.dist(p);
-            let g = if it.pattern != Pattern::None { pattern_eval(it.pattern, pr.local(p), pr.pdir, pr.radial).1 } else { 0.0 };
+            let g = if it.pattern != Pattern::None { pr.relief(p).1 } else { 0.0 };
             if it.subtract {
                 let w = (0.5 + 0.5 * (-d - f) / k).clamp(0.0, 1.0);
                 if let Some(c) = item_color(pr, p) {
@@ -1128,5 +1253,27 @@ mod tests {
         let m = sculpt_mesh(&items, 0.012, 1, shade, 1).expect("sculpt");
         check(&m);
         assert!(m.faces.iter().all(|f| f.colors.len() == f.verts.len()));
+    }
+
+    #[test]
+    fn dressed_figure_is_watertight() {
+        use crate::figure::{build_figure, FigureSpec, Limb};
+        let mut spec = FigureSpec::new(Vec3::ZERO, 30.0);
+        spec.hair = Some([0.4, 0.3, 0.2, 1.0]);
+        spec.beard = Some([0.6, 0.6, 0.6, 1.0]);
+        spec.top = Some([0.8, 0.8, 0.7, 1.0]);
+        spec.sleeves = crate::figure::Sleeves::Bell;
+        spec.robe = Some([0.4, 0.3, 0.5, 1.0]);
+        spec.robe_open = 20.0;
+        spec.cloak = Some([0.3, 0.2, 0.4, 1.0]);
+        spec.trim = Some([0.9, 0.7, 0.3, 1.0]);
+        spec.arms[1] = Limb::Target(Vec3::new(-6.0, -4.0, 18.0));
+        let fig = build_figure(&spec).expect("figure");
+        assert!(fig.marks.iter().any(|(n, _)| *n == "r_hand"));
+        let shade = SculptShade { cavity: 0.5, ridge: 0.3, mottle: None, max_faces: 80_000 };
+        let m = sculpt_mesh(&fig.items, 0.2, 0, shade, 1).expect("sculpt");
+        check(&m);
+        let bb = m.aabb();
+        assert!((bb.max.z - 30.0).abs() < 1.5, "height {:?}", bb);
     }
 }

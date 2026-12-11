@@ -2672,7 +2672,11 @@ impl<'a> Parser<'a> {
                 let k = num_kw(&["k", "blend"], 0.0)?;
                 let cell = num_kw(&["cell", "res"], 0.0)?;
                 let smooth = whole_count(num_kw(&["smooth"], 0.0)?, &ctx)?;
-                let items = parse_sculpt_shapes(shapes, k, &ctx)?;
+                let mut notes = Vec::new();
+                let items = parse_sculpt_shapes(shapes, k, &ctx, &mut notes)?;
+                for n in notes {
+                    self.scene.push_warning(n);
+                }
                 let mottle = match kw.get("mottle") {
                     Some(Val::List(m)) if m.len() == 2 => Some((m[0].as_num(&ctx)?, m[1].as_num(&ctx)?)),
                     Some(_) => return Err(format!("{ctx}: mottle expects (size, amount)")),
@@ -4044,7 +4048,12 @@ pub fn eval_pipe(scene: &mut Scene, src: &str) -> Result<(), String> {
 }
 
 /// Parse `sculpt` shape tuples: `("ball"|"cap"|"ell"|"box"|"torus"|"chain", ...)`; `-` cuts, `~` paints.
-fn parse_sculpt_shapes(v: &Val, k_default: f64, ctx: &str) -> Result<Vec<sculta_core::sdf::SdfItem>, String> {
+fn parse_sculpt_shapes(
+    v: &Val,
+    k_default: f64,
+    ctx: &str,
+    notes: &mut Vec<String>,
+) -> Result<Vec<sculta_core::sdf::SdfItem>, String> {
     use sculta_core::sdf::{Pattern, SdfItem, SdfShape};
     let Val::List(list) = v else {
         return Err(format!("{ctx}: sculpt expects a list of shape tuples like (\"ball\", x, y, z, r)"));
@@ -4061,12 +4070,23 @@ fn parse_sculpt_shapes(v: &Val, k_default: f64, ctx: &str) -> Result<Vec<sculta_
         let subtract = kind_raw.starts_with('-');
         let paint = kind_raw.starts_with('~');
         let kind = kind_raw.trim_start_matches(['-', '~']);
+        if kind == "figure" || kind == "head" {
+            let fig = parse_figure(parts, kind == "head", k_default, &ictx)?;
+            let marks: Vec<String> =
+                fig.marks.iter().map(|(n, p)| format!("{n}=({:.2},{:.2},{:.2})", p.x, p.y, p.z)).collect();
+            notes.push(format!("{ictx} {kind} landmarks: {}", marks.join(" ")));
+            out.extend(fig.items);
+            continue;
+        }
         let mut k = if paint { 0.0 } else { k_default };
         let mut color: Option<[f32; 4]> = None;
         let mut color2: Option<[f32; 4]> = None;
         let mut billow = 0.0;
         let mut pattern = Pattern::None;
         let mut dir: Option<Vec3> = None;
+        let mut shell = 0.0;
+        let mut open = 0.0;
+        let mut trim: Option<(f64, [f32; 4])> = None;
         let mut nums: Vec<f64> = Vec::new();
         let mut chain: Option<&Vec<Val>> = None;
         let mut j = 1;
@@ -4097,7 +4117,24 @@ fn parse_sculpt_shapes(v: &Val, k_default: f64, ctx: &str) -> Result<Vec<sculta_
                     j += 2;
                     continue;
                 }
-                Val::Str(s) if matches!(s.as_str(), "scales" | "plates" | "veins" | "bricks" | "noise") => {
+                Val::Str(s) if s == "shell" || s == "open" => {
+                    let val = parts.get(j + 1).ok_or(format!("{ictx}: \"{s}\" needs a value"))?.as_num(&ictx)?;
+                    if s == "shell" {
+                        shell = val.max(0.0);
+                    } else {
+                        open = val.clamp(0.0, 179.0);
+                    }
+                    j += 2;
+                    continue;
+                }
+                Val::Str(s) if s == "trim" => {
+                    let w = parts.get(j + 1).ok_or(format!("{ictx}: \"trim\" needs width, (r, g, b)"))?.as_num(&ictx)?;
+                    let c = parts.get(j + 2).ok_or(format!("{ictx}: \"trim\" needs width, (r, g, b)"))?.as_rgba(&ictx)?;
+                    trim = Some((w, c));
+                    j += 3;
+                    continue;
+                }
+                Val::Str(s) if matches!(s.as_str(), "scales" | "plates" | "veins" | "bricks" | "noise" | "folds") => {
                     let size = parts.get(j + 1).ok_or(format!("{ictx}: \"{s}\" needs size, depth"))?.as_num(&ictx)?;
                     let depth = parts.get(j + 2).ok_or(format!("{ictx}: \"{s}\" needs size, depth"))?.as_num(&ictx)?;
                     if !(size > 0.0) {
@@ -4108,6 +4145,7 @@ fn parse_sculpt_shapes(v: &Val, k_default: f64, ctx: &str) -> Result<Vec<sculta_
                         "plates" => Pattern::Plates { size, depth },
                         "veins" => Pattern::Veins { size, depth },
                         "bricks" => Pattern::Bricks { size, depth },
+                        "folds" => Pattern::Folds { size, depth },
                         _ => Pattern::Noise { size, depth },
                     };
                     j += 3;
@@ -4130,7 +4168,9 @@ fn parse_sculpt_shapes(v: &Val, k_default: f64, ctx: &str) -> Result<Vec<sculta_
         };
         let v3 = |a: usize| Vec3::new(nums[a], nums[a + 1], nums[a + 2]);
         let rot_at = |a: usize| if nums.len() >= a + 3 { v3(a) } else { Vec3::ZERO };
-        let mut push = |shape: SdfShape, k: f64| out.push(SdfItem { shape, subtract, k, color, color2, paint, pattern, dir });
+        let mut push = |shape: SdfShape, k: f64| {
+            out.push(SdfItem { shape, subtract, k, color, color2, paint, pattern, dir, shell, open, trim })
+        };
         match kind {
             "ball" | "sphere" => {
                 need(4, 4, "(x, y, z, r)")?;
@@ -4184,11 +4224,102 @@ fn parse_sculpt_shapes(v: &Val, k_default: f64, ctx: &str) -> Result<Vec<sculta_
                 }
             }
             other => {
-                return Err(format!("{ictx}: unknown kind \"{other}\" (use ball, cap, cone, ell, box, torus, tri, chain; prefix - to cut, ~ to paint)"));
+                return Err(format!("{ictx}: unknown kind \"{other}\" (use ball, cap, cone, ell, box, torus, tri, chain, figure, head; prefix - to cut, ~ to paint)"));
             }
         }
     }
     Ok(out)
+}
+
+/// `("figure", x, y, z, height, "key", value, ...)` or `("head", x, y, z, height, ...)` (chin point, head height).
+fn parse_figure(parts: &[Val], head_only: bool, k_default: f64, ctx: &str) -> Result<sculta_core::figure::FigureOut, String> {
+    use sculta_core::figure::{build_figure, FigureSpec, HairStyle, Limb, Sleeves};
+    let mut nums: Vec<f64> = Vec::new();
+    let mut j = 1;
+    while j < parts.len() && !matches!(parts[j], Val::Str(_)) {
+        nums.push(parts[j].as_num(ctx)?);
+        j += 1;
+    }
+    if nums.len() != 4 {
+        return Err(format!("{ctx}: figure/head expects x, y, z, height before its options (got {} numbers)", nums.len()));
+    }
+    let mut spec = FigureSpec::new(Vec3::new(nums[0], nums[1], nums[2]), nums[3]);
+    spec.head_only = head_only;
+    if k_default > 0.0 {
+        spec.k = k_default;
+    }
+    let limb = |v: &Val, key: &str| -> Result<Limb, String> {
+        match v {
+            Val::List(l) if l.len() == 3 => Ok(Limb::Angles(l[0].as_num(ctx)?, l[1].as_num(ctx)?, l[2].as_num(ctx)?)),
+            _ => Err(format!("{ctx}: \"{key}\" expects (forward, out, bend) degrees")),
+        }
+    };
+    while j < parts.len() {
+        let key = parts[j].as_str(ctx)?.to_string();
+        let v = parts.get(j + 1).ok_or(format!("{ctx}: figure option \"{key}\" needs a value"))?;
+        let col = || v.as_rgba(ctx);
+        match key.as_str() {
+            "heads" => spec.heads = v.as_num(ctx)?,
+            "build" => spec.build = v.as_num(ctx)?,
+            "fem" | "female" => spec.fem = v.as_num(ctx)?,
+            "facing" | "turn" => spec.facing = v.as_num(ctx)?,
+            "k" => spec.k = v.as_num(ctx)?,
+            "skin" => spec.skin = col()?,
+            "eyes" => spec.eyes = col()?,
+            "lips" => spec.lips = Some(col()?),
+            "hair" => spec.hair = Some(col()?),
+            "hairstyle" | "hair_style" => {
+                spec.hair_style = match v.as_str(ctx)? {
+                    "short" => HairStyle::Short,
+                    "long" => HairStyle::Long,
+                    "bun" => HairStyle::Bun,
+                    "bald" | "none" => HairStyle::Bald,
+                    o => return Err(format!("{ctx}: hairstyle \"{o}\" (use short, long, bun, bald)")),
+                }
+            }
+            "beard" => spec.beard = Some(col()?),
+            "beard_len" => spec.beard_len = v.as_num(ctx)?,
+            "top" | "shirt" | "tunic" => spec.top = Some(col()?),
+            "sleeves" => {
+                spec.sleeves = match v.as_str(ctx)? {
+                    "long" => Sleeves::Long,
+                    "bell" => Sleeves::Bell,
+                    "short" => Sleeves::Short,
+                    "none" | "bare" => Sleeves::None,
+                    o => return Err(format!("{ctx}: sleeves \"{o}\" (use long, bell, short, none)")),
+                }
+            }
+            "bottom" | "pants" | "legs" => spec.bottom = Some(col()?),
+            "boots" => spec.boots = Some(col()?),
+            "gloves" => spec.gloves = Some(col()?),
+            "belt" => spec.belt = Some(col()?),
+            "skirt" => spec.skirt = Some(col()?),
+            "robe" => spec.robe = Some(col()?),
+            "robe_open" => spec.robe_open = v.as_num(ctx)?,
+            "cloak" | "cape" => spec.cloak = Some(col()?),
+            "cloak_open" => spec.cloak_open = v.as_num(ctx)?,
+            "hood" => spec.hood = v.as_num(ctx)? > 0.0,
+            "mantle" | "capelet" => spec.mantle = Some(col()?),
+            "trim" => spec.trim = Some(col()?),
+            "hem" => spec.hem = v.as_num(ctx)?,
+            "larm" => spec.arms[0] = limb(v, &key)?,
+            "rarm" => spec.arms[1] = limb(v, &key)?,
+            "lhand" => spec.arms[0] = Limb::Target(v.as_vec3(ctx)?),
+            "rhand" => spec.arms[1] = Limb::Target(v.as_vec3(ctx)?),
+            "lgrip" => spec.grips[0] = v.as_num(ctx)?,
+            "rgrip" => spec.grips[1] = v.as_num(ctx)?,
+            "lleg" => spec.legs[0] = limb(v, &key)?,
+            "rleg" => spec.legs[1] = limb(v, &key)?,
+            "lfoot" => spec.legs[0] = Limb::Target(v.as_vec3(ctx)?),
+            "rfoot" => spec.legs[1] = Limb::Target(v.as_vec3(ctx)?),
+            "head_turn" => spec.head_turn = v.as_num(ctx)?,
+            "head_tilt" => spec.head_tilt = v.as_num(ctx)?,
+            "hands" => spec.hand_scale = v.as_num(ctx)?.clamp(0.6, 2.0),
+            o => return Err(format!("{ctx}: unknown figure option \"{o}\"")),
+        }
+        j += 2;
+    }
+    build_figure(&spec).map_err(|e| format!("{ctx}: {e}"))
 }
 
 fn parse_dir_vec(v: &Val, ctx: &str) -> Result<Vec3, String> {

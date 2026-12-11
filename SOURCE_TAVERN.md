@@ -18,3 +18,9 @@ separate program. All changes are released under the same license.
   the rows run along the axis and wrap around it) and `"veins"` (branching ridges stretched along
   the direction, for wing membranes and leaves); per-shape `"dir",(x,y,z)` sets the pattern
   direction (defaults to the shape's axis).
+- `sculpt` v4 (people): `("figure", x,y,z, height, ...)` expands into a proportioned human with a modeled
+  face, five-finger hands, hair styles, beard, posed limbs (angles, or hand/foot targets solved by two-bone
+  IK with grip) and layered garments (top, skirt, robe, cloak with hood, mantle, belt, boots, trim), and
+  prints landmark points for attaching props (`crates/sculta-core/src/figure.rs`); `("head", ...)` builds
+  the head alone. New per-shape options `"shell",t` (hollow; caps/cones become open tubes), `"open",deg`
+  (front wedge cut), `"trim",w,(r,g,b)` (hem and open-edge band) and the `"folds"` drapery pattern.
