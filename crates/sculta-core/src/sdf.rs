@@ -1,4 +1,5 @@
-//! Signed-distance sculpting: smooth-blended organic primitives meshed by interpolated Surface Nets.
+//! Signed-distance sculpting: smooth-blended organic primitives with surface patterns and painted
+//! vertex colors, sampled on a sparse narrow-band grid and meshed by interpolated Surface Nets.
 
 use crate::math::Vec3;
 use crate::mesh::PolyMesh;
@@ -7,35 +8,40 @@ use smallvec::smallvec;
 /// One SDF primitive. Rotations are XYZ Euler degrees about the primitive's own center.
 #[derive(Clone, Debug)]
 pub enum SdfShape {
-    Ball {
-        c: Vec3,
-        r: f64,
-    },
+    Ball { c: Vec3, r: f64 },
     /// Round cone between two centers; equal radii is a capsule.
-    Capsule {
-        a: Vec3,
-        b: Vec3,
-        ra: f64,
-        rb: f64,
-    },
-    Ellipsoid {
-        c: Vec3,
-        r: Vec3,
-        rot: Vec3,
-    },
-    RoundBox {
-        c: Vec3,
-        half: Vec3,
-        round: f64,
-        rot: Vec3,
-    },
+    Capsule { a: Vec3, b: Vec3, ra: f64, rb: f64 },
+    /// Sharp-edged capped cone; `rb = 0` gives a true point (teeth, claws, spikes).
+    Cone { a: Vec3, b: Vec3, ra: f64, rb: f64 },
+    Ellipsoid { c: Vec3, r: Vec3, rot: Vec3 },
+    RoundBox { c: Vec3, half: Vec3, round: f64, rot: Vec3 },
     /// Ring in the local XY plane.
-    Torus {
-        c: Vec3,
-        major: f64,
-        minor: f64,
-        rot: Vec3,
-    },
+    Torus { c: Vec3, major: f64, minor: f64, rot: Vec3 },
+    /// Thin slab over a triangle (wing membranes, fins, leaves); `billow` bulges its middle along the normal.
+    Tri { a: Vec3, b: Vec3, c: Vec3, t: f64, billow: f64 },
+}
+
+/// Procedural surface relief, evaluated in the shape's local frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Pattern {
+    None,
+    /// Domed plates separated by grooves (Voronoi cells of `size`).
+    Scales { size: f64, depth: f64 },
+    /// Running-bond blocks of height `size` with mortar grooves.
+    Bricks { size: f64, depth: f64 },
+    /// Fractal value noise: bark, skin wrinkles, rough stone.
+    Noise { size: f64, depth: f64 },
+}
+
+impl Pattern {
+    fn depth(&self) -> f64 {
+        match *self {
+            Pattern::None => 0.0,
+            Pattern::Scales { depth, .. } | Pattern::Bricks { depth, .. } | Pattern::Noise { depth, .. } => {
+                depth.abs()
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -46,37 +52,48 @@ pub struct SdfItem {
     pub k: f64,
     /// Display-sRGB RGBA painted into vertex colors; `None` keeps whatever color is underneath.
     pub color: Option<[f32; 4]>,
+    /// Second color: the shape paints a gradient from `color` (start/center) to `color2` (end/rim).
+    pub color2: Option<[f32; 4]>,
     /// Paint-only: colors vertices inside the shape without changing geometry.
     pub paint: bool,
+    pub pattern: Pattern,
+}
+
+impl SdfItem {
+    pub fn new(shape: SdfShape) -> Self {
+        Self { shape, subtract: false, k: 0.0, color: None, color2: None, paint: false, pattern: Pattern::None }
+    }
+}
+
+/// Whole-model shading baked into vertex colors after meshing.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SculptShade {
+    /// Darken crevices and grooves (0..1).
+    pub cavity: f64,
+    /// Lighten convex ridges and plate tops (0..1).
+    pub ridge: f64,
+    /// Fractal color variation: (feature size, amount 0..1).
+    pub mottle: Option<(f64, f64)>,
+    /// Coarsen the cell until the mesh has at most this many triangles (0 = no limit).
+    pub max_faces: usize,
 }
 
 struct Prepared {
     item: SdfItem,
     inv_rot: Option<[[f64; 3]; 3]>,
+    origin: Vec3,
     lo: Vec3,
     hi: Vec3,
 }
 
 fn transpose(m: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
-    [
-        [m[0][0], m[1][0], m[2][0]],
-        [m[0][1], m[1][1], m[2][1]],
-        [m[0][2], m[1][2], m[2][2]],
-    ]
-}
-
-fn rot_of(rot: Vec3) -> Option<[[f64; 3]; 3]> {
-    if rot.x == 0.0 && rot.y == 0.0 && rot.z == 0.0 {
-        None
-    } else {
-        Some(transpose(Vec3::euler_xyz_deg_matrix(rot.x, rot.y, rot.z)))
-    }
+    [[m[0][0], m[1][0], m[2][0]], [m[0][1], m[1][1], m[2][1]], [m[0][2], m[1][2], m[2][2]]]
 }
 
 fn shape_bounds(s: &SdfShape) -> (Vec3, Vec3) {
     match *s {
         SdfShape::Ball { c, r } => (c - Vec3::splat(r), c + Vec3::splat(r)),
-        SdfShape::Capsule { a, b, ra, rb } => (
+        SdfShape::Capsule { a, b, ra, rb } | SdfShape::Cone { a, b, ra, rb } => (
             (a - Vec3::splat(ra)).min(b - Vec3::splat(rb)),
             (a + Vec3::splat(ra)).max(b + Vec3::splat(rb)),
         ),
@@ -88,11 +105,13 @@ fn shape_bounds(s: &SdfShape) -> (Vec3, Vec3) {
             let m = half.len();
             (c - Vec3::splat(m), c + Vec3::splat(m))
         }
-        SdfShape::Torus {
-            c, major, minor, ..
-        } => {
+        SdfShape::Torus { c, major, minor, .. } => {
             let m = major + minor;
             (c - Vec3::splat(m), c + Vec3::splat(m))
+        }
+        SdfShape::Tri { a, b, c, t, billow } => {
+            let m = Vec3::splat(t * 0.5 + billow.abs());
+            (a.min(b).min(c) - m, a.max(b).max(c) + m)
         }
     }
 }
@@ -123,44 +142,234 @@ fn round_cone(p: Vec3, a: Vec3, b: Vec3, r1: f64, r2: f64) -> f64 {
     ((x2 * a2 * il2).sqrt() + y * rr) * il2 - r1
 }
 
-fn shape_dist(pr: &Prepared, p: Vec3) -> f64 {
-    let local = |c: Vec3| -> Vec3 {
-        let d = p - c;
-        match &pr.inv_rot {
+fn capped_cone(p: Vec3, a: Vec3, b: Vec3, ra: f64, rb: f64) -> f64 {
+    let rba = rb - ra;
+    let baba = (b - a).dot(b - a);
+    if baba < 1e-18 {
+        return (p - a).len() - ra.max(rb);
+    }
+    let papa = (p - a).dot(p - a);
+    let paba = (p - a).dot(b - a) / baba;
+    let x = (papa - paba * paba * baba).max(0.0).sqrt();
+    let cax = (x - if paba < 0.5 { ra } else { rb }).max(0.0);
+    let cay = (paba - 0.5).abs() - 0.5;
+    let k = rba * rba + baba;
+    let f = ((rba * (x - ra) + paba * baba) / k).clamp(0.0, 1.0);
+    let cbx = x - ra - f * rba;
+    let cby = paba - f;
+    let s = if cbx < 0.0 && cay < 0.0 { -1.0 } else { 1.0 };
+    s * (cax * cax + cay * cay * baba).min(cbx * cbx + cby * cby * baba).sqrt()
+}
+
+fn seg_dist2(e: Vec3, pe: Vec3) -> f64 {
+    let t = (e.dot(pe) / e.dot(e).max(1e-18)).clamp(0.0, 1.0);
+    (e * t - pe).len_sq()
+}
+
+fn tri_dist(p: Vec3, a: Vec3, b: Vec3, c: Vec3, billow: f64) -> f64 {
+    let (ba, cb, ac) = (b - a, c - b, a - c);
+    let nor = ba.cross(ac);
+    let nl = nor.len();
+    if nl < 1e-12 {
+        return seg_dist2(ba, p - a).min(seg_dist2(cb, p - b)).min(seg_dist2(ac, p - c)).sqrt();
+    }
+    let n = nor / nl;
+    let mut q = p;
+    if billow != 0.0 {
+        // Bulge peaks at the centroid and fades to zero along the edges (27uvw).
+        let pp = p - n * (p - a).dot(n);
+        let u = (c - b).cross(pp - b).dot(n) / nl;
+        let v = (a - c).cross(pp - c).dot(n) / nl;
+        let w = 1.0 - u - v;
+        let bump = 27.0 * u.max(0.0) * v.max(0.0) * w.max(0.0);
+        q = p - n * (billow * bump);
+    }
+    let (pa, pb, pc) = (q - a, q - b, q - c);
+    let inside = ba.cross(nor).dot(pa).signum() + cb.cross(nor).dot(pb).signum() + ac.cross(nor).dot(pc).signum();
+    let d2 = if inside < 2.0 {
+        seg_dist2(ba, pa).min(seg_dist2(cb, pb)).min(seg_dist2(ac, pc))
+    } else {
+        let d = nor.dot(pa);
+        d * d / nor.dot(nor)
+    };
+    d2.sqrt()
+}
+
+fn hash01(x: i64, y: i64, z: i64, salt: u64) -> f64 {
+    let mut h = (x as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ (y as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F)
+        ^ (z as u64).wrapping_mul(0x1656_67B1_9E37_79F9)
+        ^ salt.wrapping_mul(0x2545_F491_4F6C_DD1D);
+    h ^= h >> 31;
+    h = h.wrapping_mul(0xD6E8_FEB8_6659_FD93);
+    h ^= h >> 29;
+    (h >> 11) as f64 / (1u64 << 53) as f64
+}
+
+fn value_noise(p: Vec3) -> f64 {
+    let (fx, fy, fz) = (p.x.floor(), p.y.floor(), p.z.floor());
+    let (ix, iy, iz) = (fx as i64, fy as i64, fz as i64);
+    let s = |t: f64| t * t * (3.0 - 2.0 * t);
+    let (ux, uy, uz) = (s(p.x - fx), s(p.y - fy), s(p.z - fz));
+    let n = |dx: i64, dy: i64, dz: i64| hash01(ix + dx, iy + dy, iz + dz, 7);
+    let lerp = |a: f64, b: f64, t: f64| a + (b - a) * t;
+    let x00 = lerp(n(0, 0, 0), n(1, 0, 0), ux);
+    let x10 = lerp(n(0, 1, 0), n(1, 1, 0), ux);
+    let x01 = lerp(n(0, 0, 1), n(1, 0, 1), ux);
+    let x11 = lerp(n(0, 1, 1), n(1, 1, 1), ux);
+    lerp(lerp(x00, x10, uy), lerp(x01, x11, uy), uz) * 2.0 - 1.0
+}
+
+/// Fractal noise in roughly [-1, 1].
+fn fbm(p: Vec3) -> f64 {
+    let mut sum = 0.0;
+    let mut amp = 0.5;
+    let mut q = p;
+    for _ in 0..3 {
+        sum += value_noise(q) * amp;
+        q = q * 2.03 + Vec3::splat(17.1);
+        amp *= 0.5;
+    }
+    sum / 0.875
+}
+
+/// Relief offset (positive raises the surface) and groove amount 0..1 for coloring.
+fn pattern_eval(pat: Pattern, q: Vec3) -> (f64, f64) {
+    match pat {
+        Pattern::None => (0.0, 0.0),
+        Pattern::Scales { size, depth } => {
+            let s = q / size.max(1e-6);
+            let (cx, cy, cz) = (s.x.floor() as i64, s.y.floor() as i64, s.z.floor() as i64);
+            let mut f1 = f64::INFINITY;
+            let mut c1 = Vec3::ZERO;
+            let mut feats = [Vec3::ZERO; 27];
+            let mut n = 0;
+            for dz in -1..=1 {
+                for dy in -1..=1 {
+                    for dx in -1..=1 {
+                        let (gx, gy, gz) = (cx + dx, cy + dy, cz + dz);
+                        let f = Vec3::new(
+                            gx as f64 + 0.15 + 0.7 * hash01(gx, gy, gz, 1),
+                            gy as f64 + 0.15 + 0.7 * hash01(gx, gy, gz, 2),
+                            gz as f64 + 0.15 + 0.7 * hash01(gx, gy, gz, 3),
+                        );
+                        feats[n] = f;
+                        n += 1;
+                        let d = (s - f).len_sq();
+                        if d < f1 {
+                            f1 = d;
+                            c1 = f;
+                        }
+                    }
+                }
+            }
+            // Distance to the nearest cell border (bisector plane), in cell units.
+            let mut edge = f64::INFINITY;
+            for &f in &feats[..n] {
+                let dir = f - c1;
+                let l = dir.len();
+                if l < 1e-9 {
+                    continue;
+                }
+                edge = edge.min(((c1 + f) * 0.5 - s).dot(dir / l));
+            }
+            let plate = (edge / 0.22).clamp(0.0, 1.0);
+            let plate = plate * plate * (3.0 - 2.0 * plate);
+            let dome = 1.0 - 0.35 * f1.min(1.0);
+            (depth * (plate * dome - 1.0), 1.0 - plate)
+        }
+        Pattern::Bricks { size, depth } => {
+            let hb = size.max(1e-6);
+            let wb = hb * 2.0;
+            let row = (q.z / hb).floor();
+            let off = if (row as i64).rem_euclid(2) == 1 { 0.5 * wb } else { 0.0 };
+            let fz = (q.z / hb).rem_euclid(1.0);
+            let fx = ((q.x + off) / wb).rem_euclid(1.0);
+            let fy = ((q.y + off) / wb).rem_euclid(1.0);
+            let g = (fz.min(1.0 - fz) * hb).min(fx.min(1.0 - fx) * wb).min(fy.min(1.0 - fy) * wb);
+            let mortar = 1.0 - (g / (0.12 * hb)).clamp(0.0, 1.0);
+            let chip = fbm(q / (hb * 0.6)) * 0.35;
+            (depth * (chip - mortar), mortar)
+        }
+        Pattern::Noise { size, depth } => {
+            let n = fbm(q / size.max(1e-6));
+            (depth * n, (0.5 - 0.5 * n).clamp(0.0, 1.0) * 0.6)
+        }
+    }
+}
+
+impl Prepared {
+    fn local(&self, p: Vec3) -> Vec3 {
+        let d = p - self.origin;
+        match &self.inv_rot {
             Some(m) => d.mul_mat3(m),
             None => d,
         }
-    };
-    match pr.item.shape {
-        SdfShape::Ball { c, r } => (p - c).len() - r,
-        SdfShape::Capsule { a, b, ra, rb } => round_cone(p, a, b, ra, rb),
-        SdfShape::Ellipsoid { c, r, .. } => {
-            let q = local(c);
-            let k0 = Vec3::new(q.x / r.x, q.y / r.y, q.z / r.z).len();
-            let k1 = Vec3::new(q.x / (r.x * r.x), q.y / (r.y * r.y), q.z / (r.z * r.z)).len();
-            if k1 < 1e-12 {
-                -r.x.min(r.y).min(r.z)
-            } else {
-                k0 * (k0 - 1.0) / k1
+    }
+
+    fn contains(&self, p: Vec3) -> bool {
+        p.x >= self.lo.x && p.y >= self.lo.y && p.z >= self.lo.z && p.x <= self.hi.x && p.y <= self.hi.y && p.z <= self.hi.z
+    }
+
+    fn base_dist(&self, p: Vec3) -> f64 {
+        match self.item.shape {
+            SdfShape::Ball { c, r } => (p - c).len() - r,
+            SdfShape::Capsule { a, b, ra, rb } => round_cone(p, a, b, ra, rb),
+            SdfShape::Cone { a, b, ra, rb } => capped_cone(p, a, b, ra, rb),
+            SdfShape::Ellipsoid { r, .. } => {
+                let q = self.local(p);
+                let k0 = Vec3::new(q.x / r.x, q.y / r.y, q.z / r.z).len();
+                let k1 = Vec3::new(q.x / (r.x * r.x), q.y / (r.y * r.y), q.z / (r.z * r.z)).len();
+                if k1 < 1e-12 {
+                    -r.x.min(r.y).min(r.z)
+                } else {
+                    k0 * (k0 - 1.0) / k1
+                }
             }
+            SdfShape::RoundBox { half, round, .. } => {
+                let q = self.local(p);
+                let rd = round.min(half.x).min(half.y).min(half.z).max(0.0);
+                let d = Vec3::new(q.x.abs() - half.x + rd, q.y.abs() - half.y + rd, q.z.abs() - half.z + rd);
+                let outside = Vec3::new(d.x.max(0.0), d.y.max(0.0), d.z.max(0.0)).len();
+                outside + d.x.max(d.y).max(d.z).min(0.0) - rd
+            }
+            SdfShape::Torus { major, minor, .. } => {
+                let q = self.local(p);
+                let t = (q.x * q.x + q.y * q.y).sqrt() - major;
+                (t * t + q.z * q.z).sqrt() - minor
+            }
+            SdfShape::Tri { a, b, c, t, billow } => tri_dist(p, a, b, c, billow) - t * 0.5,
         }
-        SdfShape::RoundBox { c, half, round, .. } => {
-            let q = local(c);
-            let rd = round.min(half.x).min(half.y).min(half.z).max(0.0);
-            let d = Vec3::new(
-                q.x.abs() - half.x + rd,
-                q.y.abs() - half.y + rd,
-                q.z.abs() - half.z + rd,
-            );
-            let outside = Vec3::new(d.x.max(0.0), d.y.max(0.0), d.z.max(0.0)).len();
-            outside + d.x.max(d.y).max(d.z).min(0.0) - rd
+    }
+
+    /// Distance including surface relief; relief only applies near the surface so far values stay sane.
+    fn dist(&self, p: Vec3) -> f64 {
+        let d = self.base_dist(p);
+        let depth = self.item.pattern.depth();
+        if depth == 0.0 || d.abs() > depth * 3.0 {
+            return d;
         }
-        SdfShape::Torus {
-            c, major, minor, ..
-        } => {
-            let q = local(c);
-            let t = (q.x * q.x + q.y * q.y).sqrt() - major;
-            (t * t + q.z * q.z).sqrt() - minor
+        d - pattern_eval(self.item.pattern, self.local(p)).0
+    }
+
+    /// Gradient parameter 0..1 for two-color paint.
+    fn grad_t(&self, p: Vec3) -> f64 {
+        match self.item.shape {
+            SdfShape::Capsule { a, b, .. } | SdfShape::Cone { a, b, .. } => {
+                let ab = b - a;
+                ((p - a).dot(ab) / ab.dot(ab).max(1e-18)).clamp(0.0, 1.0)
+            }
+            SdfShape::Ball { c, r } => ((p - c).len() / r.max(1e-9)).clamp(0.0, 1.0),
+            SdfShape::Ellipsoid { r, .. } => {
+                let q = self.local(p);
+                Vec3::new(q.x / r.x, q.y / r.y, q.z / r.z).len().clamp(0.0, 1.0)
+            }
+            SdfShape::Tri { a, b, c, .. } => {
+                // From the first corner (the wing root) toward the far edge.
+                let far = (b - a).len().max((c - a).len()).max(1e-9);
+                ((p - a).len() / far).clamp(0.0, 1.0)
+            }
+            _ => 0.0,
         }
     }
 }
@@ -184,10 +393,10 @@ fn validate(s: &SdfShape) -> Result<(), String> {
     };
     match *s {
         SdfShape::Ball { r, .. } => pos(r, "ball radius"),
-        SdfShape::Capsule { ra, rb, .. } => {
-            pos(ra.max(rb), "capsule radius")?;
+        SdfShape::Capsule { ra, rb, .. } | SdfShape::Cone { ra, rb, .. } => {
+            pos(ra.max(rb), "radius")?;
             if ra < 0.0 || rb < 0.0 {
-                return Err("sculpt: capsule radii must be >= 0".into());
+                return Err("sculpt: radii must be >= 0".into());
             }
             Ok(())
         }
@@ -205,351 +414,523 @@ fn validate(s: &SdfShape) -> Result<(), String> {
             pos(major, "torus major radius")?;
             pos(minor, "torus minor radius")
         }
+        SdfShape::Tri { t, .. } => pos(t, "tri thickness"),
     }
 }
 
-/// Mesh a sequence of smooth-blended SDF primitives. `cell` <= 0 picks ~1/96 of the largest extent.
+fn prepare(items: &[SdfItem]) -> Result<Vec<Prepared>, String> {
+    let mut out = Vec::with_capacity(items.len());
+    for it in items {
+        validate(&it.shape)?;
+        let (rot, origin) = match it.shape {
+            SdfShape::Ellipsoid { c, rot, .. } | SdfShape::RoundBox { c, rot, .. } | SdfShape::Torus { c, rot, .. } => {
+                (rot, c)
+            }
+            SdfShape::Ball { c, .. } => (Vec3::ZERO, c),
+            SdfShape::Capsule { a, .. } | SdfShape::Cone { a, .. } | SdfShape::Tri { a, .. } => (Vec3::ZERO, a),
+        };
+        let inv_rot = if rot.x == 0.0 && rot.y == 0.0 && rot.z == 0.0 {
+            None
+        } else {
+            Some(transpose(Vec3::euler_xyz_deg_matrix(rot.x, rot.y, rot.z)))
+        };
+        let (a, b) = shape_bounds(&it.shape);
+        let pad = Vec3::splat(it.k.max(0.0) * 1.5 + it.pattern.depth() * 1.5);
+        out.push(Prepared { item: it.clone(), inv_rot, origin, lo: a - pad, hi: b + pad });
+    }
+    Ok(out)
+}
+
+/// Field value at `p` from the listed items, replayed in order.
+fn field_at(prep: &[Prepared], list: &[u32], p: Vec3, far: f64) -> f64 {
+    let mut f = far;
+    for &i in list {
+        let pr = &prep[i as usize];
+        if pr.item.paint || !pr.contains(p) {
+            continue;
+        }
+        let d = pr.dist(p);
+        let k = pr.item.k.max(0.0);
+        f = if pr.item.subtract { -smin(-f, d, k) } else { smin(f, d, k) };
+    }
+    f
+}
+
+const B: usize = 8;
+const B3: usize = B * B * B;
+/// Max active narrow-band blocks (each holds 8^3 samples); the cell grows until the model fits.
+const MAX_BLOCKS: usize = 60_000;
+
+struct Grid {
+    h: f64,
+    origin: Vec3,
+    /// Block counts per axis.
+    nb: [usize; 3],
+    /// Block -> active index, or `u32::MAX`.
+    slot: Vec<u32>,
+    /// Coarse field at block centers (gives inactive blocks their sign).
+    coarse: Vec<f32>,
+    blocks: Vec<[usize; 3]>,
+    /// Samples owned by each active block (B^3, lower corner of each cell).
+    samples: Vec<Vec<f32>>,
+    /// Items that can affect each active block, in script order.
+    lists: Vec<Vec<u32>>,
+}
+
+impl Grid {
+    fn bidx(&self, b: [usize; 3]) -> usize {
+        (b[2] * self.nb[1] + b[1]) * self.nb[0] + b[0]
+    }
+
+    fn slot_of(&self, g: [usize; 3]) -> Option<(usize, usize)> {
+        let b = [g[0] / B, g[1] / B, g[2] / B];
+        if b[0] >= self.nb[0] || b[1] >= self.nb[1] || b[2] >= self.nb[2] {
+            return None;
+        }
+        let bi = self.bidx(b);
+        Some((bi, ((g[2] % B) * B + (g[1] % B)) * B + (g[0] % B)))
+    }
+
+    fn sample(&self, g: [usize; 3]) -> f32 {
+        let far = self.h as f32 * 4.0;
+        match self.slot_of(g) {
+            None => far,
+            Some((bi, li)) => match self.slot[bi] {
+                u32::MAX => {
+                    if self.coarse[bi] < 0.0 {
+                        -far
+                    } else {
+                        far
+                    }
+                }
+                s => self.samples[s as usize][li],
+            },
+        }
+    }
+
+    fn pos(&self, g: [usize; 3]) -> Vec3 {
+        self.origin + Vec3::new(g[0] as f64, g[1] as f64, g[2] as f64) * self.h
+    }
+
+    fn list_at(&self, p: Vec3) -> Option<&Vec<u32>> {
+        let g = (p - self.origin) / (self.h * B as f64);
+        if g.x < 0.0 || g.y < 0.0 || g.z < 0.0 {
+            return None;
+        }
+        let b = [g.x as usize, g.y as usize, g.z as usize];
+        if b[0] >= self.nb[0] || b[1] >= self.nb[1] || b[2] >= self.nb[2] {
+            return None;
+        }
+        let s = self.slot[self.bidx(b)];
+        (s != u32::MAX).then(|| &self.lists[s as usize])
+    }
+}
+
+fn build_grid(prep: &[Prepared], h: f64, lo: Vec3, hi: Vec3) -> Option<Grid> {
+    let size = hi - lo;
+    let origin = lo - Vec3::splat(2.0 * h);
+    let ncell = |s: f64| (s / h).ceil() as usize + 5;
+    let nb = [ncell(size.x).div_ceil(B), ncell(size.y).div_ceil(B), ncell(size.z).div_ceil(B)];
+    let total = nb[0] * nb[1] * nb[2];
+    if total > 40_000_000 {
+        return None;
+    }
+    let bsize = h * B as f64;
+    let half_diag = 0.5 * bsize * 3f64.sqrt();
+    // Item lists reach past the block so shading probes along the normal stay covered.
+    let reach = 12.0 * h;
+    let far = (size.len() * 4.0) as f32;
+    let max_depth = prep.iter().map(|p| p.item.pattern.depth()).fold(0.0, f64::max);
+    let max_billow = prep
+        .iter()
+        .map(|p| match p.item.shape {
+            SdfShape::Tri { billow, .. } => billow.abs(),
+            _ => 0.0,
+        })
+        .fold(0.0, f64::max);
+
+    // Coarse pass at block centers, each item touching only blocks near its bounds.
+    let mut coarse = vec![far; total];
+    let brange = |lo_v: f64, hi_v: f64, o: f64, n: usize| -> (usize, usize) {
+        let a = (((lo_v - o) / bsize).floor().max(0.0) as usize).min(n - 1);
+        let b = (((hi_v - o) / bsize).floor().max(0.0) as usize).min(n - 1);
+        (a, b)
+    };
+    let mut pairs: Vec<(u32, u32)> = Vec::new();
+    for (ii, pr) in prep.iter().enumerate() {
+        let grow = half_diag + reach;
+        let (x0, x1) = brange(pr.lo.x - grow, pr.hi.x + grow, origin.x, nb[0]);
+        let (y0, y1) = brange(pr.lo.y - grow, pr.hi.y + grow, origin.y, nb[1]);
+        let (z0, z1) = brange(pr.lo.z - grow, pr.hi.z + grow, origin.z, nb[2]);
+        let k = pr.item.k.max(0.0);
+        for bz in z0..=z1 {
+            for by in y0..=y1 {
+                for bx in x0..=x1 {
+                    let bi = (bz * nb[1] + by) * nb[0] + bx;
+                    pairs.push((bi as u32, ii as u32));
+                    if pr.item.paint {
+                        continue;
+                    }
+                    let p = origin + Vec3::new(bx as f64 + 0.5, by as f64 + 0.5, bz as f64 + 0.5) * bsize;
+                    let d = pr.base_dist(p);
+                    let f = coarse[bi] as f64;
+                    coarse[bi] = if pr.item.subtract { -smin(-f, d, k) } else { smin(f, d, k) } as f32;
+                }
+            }
+        }
+    }
+    pairs.sort_unstable();
+    let band = half_diag * 1.15 + max_depth * 2.0 + max_billow + 2.0 * h;
+    let mut grid = Grid {
+        h,
+        origin,
+        nb,
+        slot: vec![u32::MAX; total],
+        coarse,
+        blocks: Vec::new(),
+        samples: Vec::new(),
+        lists: Vec::new(),
+    };
+    let list_of = |bi: usize| -> Vec<u32> {
+        let start = pairs.partition_point(|e| (e.0 as usize) < bi);
+        pairs[start..].iter().take_while(|e| e.0 as usize == bi).map(|e| e.1).collect()
+    };
+    let mut queue: Vec<[usize; 3]> = Vec::new();
+    for bz in 0..nb[2] {
+        for by in 0..nb[1] {
+            for bx in 0..nb[0] {
+                if (grid.coarse[(bz * nb[1] + by) * nb[0] + bx] as f64).abs() < band {
+                    queue.push([bx, by, bz]);
+                }
+            }
+        }
+    }
+    // Activate and sample, then pull in any inactive neighbor whose sign disagrees with our border.
+    while !queue.is_empty() {
+        let mut fresh: Vec<usize> = Vec::new();
+        for b in std::mem::take(&mut queue) {
+            let bi = grid.bidx(b);
+            if grid.slot[bi] != u32::MAX {
+                continue;
+            }
+            if grid.blocks.len() >= MAX_BLOCKS {
+                return None;
+            }
+            grid.slot[bi] = grid.blocks.len() as u32;
+            let list = list_of(bi);
+            let mut s = vec![0f32; B3];
+            for lz in 0..B {
+                for ly in 0..B {
+                    for lx in 0..B {
+                        let p = grid.pos([b[0] * B + lx, b[1] * B + ly, b[2] * B + lz]);
+                        let mut v = field_at(prep, &list, p, far as f64) as f32;
+                        if v == 0.0 {
+                            v = 1e-7;
+                        }
+                        s[(lz * B + ly) * B + lx] = v;
+                    }
+                }
+            }
+            grid.blocks.push(b);
+            grid.samples.push(s);
+            grid.lists.push(list);
+            fresh.push(grid.blocks.len() - 1);
+        }
+        for ai in fresh {
+            let b = grid.blocks[ai];
+            for dz in -1i64..=1 {
+                for dy in -1i64..=1 {
+                    for dx in -1i64..=1 {
+                        if dx == 0 && dy == 0 && dz == 0 {
+                            continue;
+                        }
+                        let nbk = [b[0] as i64 + dx, b[1] as i64 + dy, b[2] as i64 + dz];
+                        if (0..3).any(|i| nbk[i] < 0 || nbk[i] >= nb[i] as i64) {
+                            continue;
+                        }
+                        let nbu = [nbk[0] as usize, nbk[1] as usize, nbk[2] as usize];
+                        let nbi = grid.bidx(nbu);
+                        if grid.slot[nbi] != u32::MAX {
+                            continue;
+                        }
+                        let nsign = grid.coarse[nbi] < 0.0;
+                        let range = |d: i64| if d < 0 { 0..1 } else if d > 0 { B - 1..B } else { 0..B };
+                        let s = &grid.samples[ai];
+                        let disagree = range(dz).any(|lz| {
+                            range(dy).any(|ly| range(dx).any(|lx| (s[(lz * B + ly) * B + lx] < 0.0) != nsign))
+                        });
+                        if disagree {
+                            queue.push(nbu);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Some(grid)
+}
+
+/// Mesh a sequence of smooth-blended SDF primitives. `cell` <= 0 picks ~1/160 of the largest extent.
 pub fn sculpt_mesh(
     items: &[SdfItem],
     cell: f64,
     smooth_passes: usize,
+    shade: SculptShade,
     op_id: u32,
 ) -> Result<PolyMesh, String> {
-    if items.is_empty() {
-        return Err("sculpt: no shapes".into());
-    }
     match items.iter().find(|i| !i.paint) {
         None => return Err("sculpt: needs at least one shape that adds material".into()),
-        Some(first) if first.subtract => {
-            return Err("sculpt: the first shape must add material, not cut".into())
-        }
+        Some(first) if first.subtract => return Err("sculpt: the first shape must add material, not cut".into()),
         _ => {}
     }
-    let mut prepared = Vec::with_capacity(items.len());
+    let mut prep = prepare(items)?;
     let mut lo = Vec3::splat(f64::INFINITY);
     let mut hi = Vec3::splat(f64::NEG_INFINITY);
-    for it in items {
-        validate(&it.shape)?;
-        let rot = match it.shape {
-            SdfShape::Ellipsoid { rot, .. }
-            | SdfShape::RoundBox { rot, .. }
-            | SdfShape::Torus { rot, .. } => rot,
-            _ => Vec3::ZERO,
-        };
-        let (a, b) = shape_bounds(&it.shape);
-        let pad = Vec3::splat(it.k.max(0.0) * 1.5);
-        if !it.subtract && !it.paint {
-            lo = lo.min(a);
-            hi = hi.max(b);
-        }
-        prepared.push(Prepared {
-            item: it.clone(),
-            inv_rot: rot_of(rot),
-            lo: a - pad,
-            hi: b + pad,
-        });
+    for p in prep.iter().filter(|p| !p.item.subtract && !p.item.paint) {
+        lo = lo.min(p.lo);
+        hi = hi.max(p.hi);
     }
-    let kmax = items.iter().map(|i| i.k.max(0.0)).fold(0.0, f64::max);
-    lo = lo - Vec3::splat(kmax * 0.5);
-    hi = hi + Vec3::splat(kmax * 0.5);
-    let size = hi - lo;
-    let max_axis = size.x.max(size.y).max(size.z);
+    let max_axis = (hi - lo).x.max((hi - lo).y).max((hi - lo).z);
     if !max_axis.is_finite() || max_axis <= 0.0 {
         return Err("sculpt: shapes have no extent".into());
     }
-    let mut h = if cell.is_finite() && cell > 0.0 {
-        cell
-    } else {
-        max_axis / 96.0
-    };
-    const MAX_CELLS_AXIS: f64 = 220.0;
-    const MAX_CELLS_TOTAL: f64 = 7.0e6;
-    if max_axis / h > MAX_CELLS_AXIS {
-        h = max_axis / MAX_CELLS_AXIS;
-    }
-    let vol_cells = (size.x / h + 5.0) * (size.y / h + 5.0) * (size.z / h + 5.0);
-    if vol_cells > MAX_CELLS_TOTAL {
-        h *= (vol_cells / MAX_CELLS_TOTAL).cbrt();
-    }
-    let origin = lo - Vec3::splat(2.0 * h);
-    let nx = (size.x / h).ceil() as usize + 5;
-    let ny = (size.y / h).ceil() as usize + 5;
-    let nz = (size.z / h).ceil() as usize + 5;
-    let idx3 = |x: usize, y: usize, z: usize| (z * ny + y) * nx + x;
-    let far = (max_axis * 4.0) as f32;
-    let mut field = vec![far; nx * ny * nz];
-
-    for pr in prepared.iter().filter(|p| !p.item.paint) {
-        let to_i = |v: f64, o: f64, n: usize| -> usize {
-            (((v - o) / h).floor().max(0.0) as usize).min(n - 1)
-        };
-        let to_hi = |v: f64, o: f64, n: usize| -> usize {
-            (((v - o) / h).ceil().max(0.0) as usize).min(n - 1)
-        };
-        let (x0, x1) = (to_i(pr.lo.x, origin.x, nx), to_hi(pr.hi.x, origin.x, nx));
-        let (y0, y1) = (to_i(pr.lo.y, origin.y, ny), to_hi(pr.hi.y, origin.y, ny));
-        let (z0, z1) = (to_i(pr.lo.z, origin.z, nz), to_hi(pr.hi.z, origin.z, nz));
-        let k = pr.item.k.max(0.0);
-        for z in z0..=z1 {
-            let pz = origin.z + z as f64 * h;
-            for y in y0..=y1 {
-                let py = origin.y + y as f64 * h;
-                for x in x0..=x1 {
-                    let p = Vec3::new(origin.x + x as f64 * h, py, pz);
-                    let d = shape_dist(pr, p);
-                    let i = idx3(x, y, z);
-                    let f = field[i] as f64;
-                    field[i] = if pr.item.subtract {
-                        -smin(-f, d, k)
-                    } else {
-                        smin(f, d, k)
-                    } as f32;
+    let mut h = if cell.is_finite() && cell > 0.0 { cell } else { max_axis / 160.0 };
+    h = h.max(max_axis / 3000.0);
+    // Rare grid-aligned configurations still pinch; a slightly different cell size avoids them.
+    let mut last = None;
+    for jitter in [1.0, 0.987, 1.011, 0.973, 1.029, 1.0, 1.0, 1.0] {
+        let grid = loop {
+            // Membranes thinner than ~2 cells would be missed by the grid and come out perforated.
+            for (pr, it) in prep.iter_mut().zip(items) {
+                if let (SdfShape::Tri { t, .. }, SdfShape::Tri { t: t0, .. }) = (&mut pr.item.shape, &it.shape) {
+                    *t = t0.max(2.2 * h * jitter);
+                    let (a, b) = shape_bounds(&pr.item.shape);
+                    let pad = Vec3::splat(pr.item.k.max(0.0) * 1.5 + pr.item.pattern.depth() * 1.5);
+                    pr.lo = a - pad;
+                    pr.hi = b + pad;
                 }
             }
-        }
-    }
-
-    // Exact zeros would make crossings ambiguous.
-    for v in field.iter_mut() {
-        if *v == 0.0 {
-            *v = 1e-7;
-        }
-    }
-    resolve_ambiguous_faces(&mut field, nx, ny, nz);
-    for x in 0..nx {
-        for y in 0..ny {
-            for z in [0, nz - 1] {
-                field[idx3(x, y, z)] = field[idx3(x, y, z)].max(1e-6);
+            if let Some(g) = build_grid(&prep, h * jitter, lo, hi) {
+                break g;
             }
+            h *= 1.25;
+            if max_axis / h < 16.0 {
+                return Err("sculpt: model too large to mesh".into());
+            }
+        };
+        let m = mesh_grid(grid, &prep, smooth_passes, shade, op_id)?;
+        if shade.max_faces > 0 && m.faces.len() > shade.max_faces {
+            // Faces scale with 1/h^2; overshoot slightly so one retry usually fits.
+            h *= (m.faces.len() as f64 / shade.max_faces as f64).sqrt() * 1.04;
+            continue;
         }
+        let inv = crate::invariants::MeshInvariants::compute(&m);
+        if inv.watertight && inv.consistent_winding && inv.non_manifold_edges == 0 && inv.non_manifold_verts == 0 {
+            return Ok(m);
+        }
+        last = Some(m);
     }
+    last.ok_or_else(|| "sculpt: meshing failed".into())
+}
 
+fn mesh_grid(
+    grid: Grid,
+    prep: &[Prepared],
+    smooth_passes: usize,
+    shade: SculptShade,
+    op_id: u32,
+) -> Result<PolyMesh, String> {
+    // Marching tetrahedra on the Kuhn split: neighboring cubes share tet faces, so the
+    // piecewise-linear level set is always a closed 2-manifold (no ambiguous cases).
+    const TETS: [[usize; 4]; 6] =
+        [[0, 1, 3, 7], [0, 1, 5, 7], [0, 2, 3, 7], [0, 2, 6, 7], [0, 4, 5, 7], [0, 4, 6, 7]];
+    let nx = (grid.nb[0] * B + 1) as u64;
+    let ny = (grid.nb[1] * B + 1) as u64;
     let mut out = PolyMesh::new();
-    let mut cell_vert = vec![u32::MAX; nx * ny * nz];
-    const EDGES: [(usize, usize); 12] = [
-        (0, 1),
-        (2, 3),
-        (4, 5),
-        (6, 7),
-        (0, 2),
-        (1, 3),
-        (4, 6),
-        (5, 7),
-        (0, 4),
-        (1, 5),
-        (2, 6),
-        (3, 7),
-    ];
-    for z in 0..nz - 1 {
-        for y in 0..ny - 1 {
-            for x in 0..nx - 1 {
-                let mut vals = [0.0f32; 8];
-                let mut mask = 0u8;
-                for (c, val) in vals.iter_mut().enumerate() {
-                    let v = field[idx3(x + (c & 1), y + ((c >> 1) & 1), z + ((c >> 2) & 1))];
-                    *val = v;
-                    if v < 0.0 {
-                        mask |= 1 << c;
-                    }
-                }
-                if mask == 0 || mask == 255 {
-                    continue;
-                }
-                let mut sum = Vec3::ZERO;
-                let mut cnt = 0.0;
-                for &(a, b) in &EDGES {
-                    if ((mask >> a) & 1) != ((mask >> b) & 1) {
-                        let (fa, fb) = (vals[a] as f64, vals[b] as f64);
-                        let t = (fa / (fa - fb)).clamp(0.0, 1.0);
-                        let ca =
-                            Vec3::new((a & 1) as f64, ((a >> 1) & 1) as f64, ((a >> 2) & 1) as f64);
-                        let cb =
-                            Vec3::new((b & 1) as f64, ((b >> 1) & 1) as f64, ((b >> 2) & 1) as f64);
-                        sum += ca + (cb - ca) * t;
-                        cnt += 1.0;
-                    }
-                }
-                let local = sum / cnt;
-                let p = origin
-                    + Vec3::new(x as f64 + local.x, y as f64 + local.y, z as f64 + local.z) * h;
-                cell_vert[idx3(x, y, z)] = out.add_vert(p) as u32;
-            }
+    let mut edge_vert: std::collections::HashMap<u64, u32> = std::collections::HashMap::new();
+    let corner = |g: [usize; 3], c: usize| [g[0] + (c & 1), g[1] + ((c >> 1) & 1), g[2] + ((c >> 2) & 1)];
+    let mut vert_on = |out: &mut PolyMesh, a: [usize; 3], fa: f32, b: [usize; 3], fb: f32| -> usize {
+        // Edges in the Kuhn split always run from the componentwise-smaller corner.
+        let (lo, hi, flo, fhi) = if a <= b { (a, b, fa, fb) } else { (b, a, fb, fa) };
+        let dir = (hi[0] - lo[0]) | ((hi[1] - lo[1]) << 1) | ((hi[2] - lo[2]) << 2);
+        let key = ((lo[2] as u64 * ny + lo[1] as u64) * nx + lo[0] as u64) * 8 + dir as u64;
+        if let Some(&v) = edge_vert.get(&key) {
+            return v as usize;
         }
-    }
-
-    for z in 1..nz - 1 {
-        for y in 1..ny - 1 {
-            for x in 1..nx - 1 {
-                let s0 = field[idx3(x, y, z)] < 0.0;
-                let mut quad = |cells: [usize; 4], flip: bool| {
-                    let v: [u32; 4] = [
-                        cell_vert[cells[0]],
-                        cell_vert[cells[1]],
-                        cell_vert[cells[2]],
-                        cell_vert[cells[3]],
-                    ];
-                    if v.iter().any(|&i| i == u32::MAX) {
-                        return;
+        let t = (flo as f64 / (flo as f64 - fhi as f64)).clamp(0.0, 1.0);
+        let p = grid.pos(lo) + (grid.pos(hi) - grid.pos(lo)) * t;
+        let v = out.add_vert(p);
+        edge_vert.insert(key, v as u32);
+        v
+    };
+    for &b in grid.blocks.iter() {
+        for lz in 0..B {
+            for ly in 0..B {
+                for lx in 0..B {
+                    let g = [b[0] * B + lx, b[1] * B + ly, b[2] * B + lz];
+                    let vals: [f32; 8] = core::array::from_fn(|c| grid.sample(corner(g, c)));
+                    let inside = vals.iter().filter(|v| **v < 0.0).count();
+                    if inside == 0 || inside == 8 {
+                        continue;
                     }
-                    let q = if flip {
-                        smallvec![v[0] as usize, v[3] as usize, v[2] as usize, v[1] as usize]
-                    } else {
-                        smallvec![v[0] as usize, v[1] as usize, v[2] as usize, v[3] as usize]
-                    };
-                    out.add_face(q, op_id, Some("sculpt"));
-                };
-                if s0 != (field[idx3(x + 1, y, z)] < 0.0) {
-                    quad(
-                        [
-                            idx3(x, y - 1, z - 1),
-                            idx3(x, y, z - 1),
-                            idx3(x, y, z),
-                            idx3(x, y - 1, z),
-                        ],
-                        !s0,
-                    );
-                }
-                if s0 != (field[idx3(x, y + 1, z)] < 0.0) {
-                    quad(
-                        [
-                            idx3(x - 1, y, z - 1),
-                            idx3(x - 1, y, z),
-                            idx3(x, y, z),
-                            idx3(x, y, z - 1),
-                        ],
-                        !s0,
-                    );
-                }
-                if s0 != (field[idx3(x, y, z + 1)] < 0.0) {
-                    quad(
-                        [
-                            idx3(x - 1, y - 1, z),
-                            idx3(x, y - 1, z),
-                            idx3(x, y, z),
-                            idx3(x - 1, y, z),
-                        ],
-                        !s0,
-                    );
+                    for tet in TETS {
+                        let ins: Vec<usize> = tet.iter().copied().filter(|&c| vals[c] < 0.0).collect();
+                        let outs: Vec<usize> = tet.iter().copied().filter(|&c| vals[c] >= 0.0).collect();
+                        if ins.is_empty() || outs.is_empty() {
+                            continue;
+                        }
+                        let mut cross = |i: usize, o: usize| vert_on(&mut out, corner(g, i), vals[i], corner(g, o), vals[o]);
+                        let polys: Vec<Vec<usize>> = match (ins.len(), outs.len()) {
+                            (1, 3) => vec![vec![cross(ins[0], outs[0]), cross(ins[0], outs[1]), cross(ins[0], outs[2])]],
+                            (3, 1) => vec![vec![cross(ins[0], outs[0]), cross(ins[1], outs[0]), cross(ins[2], outs[0])]],
+                            _ => {
+                                let (a, b2, c, d) = (
+                                    cross(ins[0], outs[0]),
+                                    cross(ins[0], outs[1]),
+                                    cross(ins[1], outs[1]),
+                                    cross(ins[1], outs[0]),
+                                );
+                                vec![vec![a, b2, c], vec![a, c, d]]
+                            }
+                        };
+                        let cin = ins.iter().fold(Vec3::ZERO, |acc, &c| acc + grid.pos(corner(g, c))) / ins.len() as f64;
+                        let cout = outs.iter().fold(Vec3::ZERO, |acc, &c| acc + grid.pos(corner(g, c))) / outs.len() as f64;
+                        for mut t in polys {
+                            if t[0] == t[1] || t[1] == t[2] || t[0] == t[2] {
+                                continue;
+                            }
+                            let (p0, p1, p2) = (out.verts[t[0]], out.verts[t[1]], out.verts[t[2]]);
+                            if (p1 - p0).cross(p2 - p0).dot(cout - cin) < 0.0 {
+                                t.swap(1, 2);
+                            }
+                            out.add_face(smallvec![t[0], t[1], t[2]], op_id, Some("sculpt"));
+                        }
+                    }
                 }
             }
         }
     }
     if out.faces.is_empty() {
-        return Err(
-            "sculpt: produced an empty surface (all shapes cut away, or cell too large)".into(),
-        );
+        return Err("sculpt: produced an empty surface (all shapes cut away, or cell too large)".into());
     }
     taubin(&mut out, smooth_passes);
-    if prepared.iter().any(|p| p.item.color.is_some()) {
-        paint_vertices(&mut out, &prepared, h);
-    }
     out.ensure_outward_winding();
+    let wants_color = prep.iter().any(|p| p.item.color.is_some())
+        || shade.cavity > 0.0
+        || shade.ridge > 0.0
+        || shade.mottle.is_some();
+    if wants_color {
+        paint_vertices(&mut out, &grid, prep, shade);
+    }
     out.smooth_angle_deg = Some(180.0);
     Ok(out)
 }
 
 fn mix4(a: [f32; 4], b: [f32; 4], t: f64) -> [f32; 4] {
     let t = t.clamp(0.0, 1.0) as f32;
-    [
-        a[0] + (b[0] - a[0]) * t,
-        a[1] + (b[1] - a[1]) * t,
-        a[2] + (b[2] - a[2]) * t,
-        a[3] + (b[3] - a[3]) * t,
-    ]
+    [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t, a[3] + (b[3] - a[3]) * t]
 }
 
-/// Replays the blend per vertex so colors follow whichever shape owns the surface, softened over `k`.
-fn paint_vertices(out: &mut PolyMesh, prepared: &[Prepared], h: f64) {
+fn item_color(pr: &Prepared, p: Vec3) -> Option<[f32; 4]> {
+    let c = pr.item.color?;
+    Some(match pr.item.color2 {
+        Some(c2) => mix4(c, c2, pr.grad_t(p)),
+        None => c,
+    })
+}
+
+/// Replays the blend per vertex so colors follow whichever shape owns the surface, then bakes shading.
+fn paint_vertices(out: &mut PolyMesh, grid: &Grid, prep: &[Prepared], shade: SculptShade) {
     const WHITE: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
-    let mut vcol = vec![WHITE; out.verts.len()];
-    for (vi, &p) in out.verts.iter().enumerate() {
+    let h = grid.h;
+    let nv = out.verts.len();
+    // Area-weighted vertex normals and one-ring centroids (outward winding is already fixed).
+    let mut normals = vec![Vec3::ZERO; nv];
+    let mut ring = vec![Vec3::ZERO; nv];
+    let mut ring_n = vec![0.0f64; nv];
+    for f in &out.faces {
+        let k = f.verts.len();
+        let mut n = Vec3::ZERO;
+        for i in 0..k {
+            n += out.verts[f.verts[i]].cross(out.verts[f.verts[(i + 1) % k]]);
+        }
+        for i in 0..k {
+            let v = f.verts[i];
+            normals[v] += n;
+            ring[v] += out.verts[f.verts[(i + 1) % k]] + out.verts[f.verts[(i + k - 1) % k]];
+            ring_n[v] += 2.0;
+        }
+    }
+    let mut vcol = vec![WHITE; nv];
+    for vi in 0..nv {
+        let p = out.verts[vi];
+        let Some(list) = grid.list_at(p) else { continue };
         let mut f = f64::INFINITY;
         let mut col = WHITE;
-        for pr in prepared {
-            let d = shape_dist(pr, p);
+        let mut groove = 0.0f64;
+        for &ii in list {
+            let pr = &prep[ii as usize];
+            if !pr.contains(p) {
+                continue;
+            }
             let it = &pr.item;
             let k = it.k.max(h * 0.5);
             if it.paint {
-                if let Some(c) = it.color {
-                    let w = (0.5 - 0.5 * d / k).clamp(0.0, 1.0);
-                    let w = w * w * (3.0 - 2.0 * w);
-                    col = mix4(col, c, w);
+                if let Some(c) = item_color(pr, p) {
+                    let w = (0.5 - 0.5 * pr.base_dist(p) / k).clamp(0.0, 1.0);
+                    col = mix4(col, c, w * w * (3.0 - 2.0 * w));
                 }
                 continue;
             }
-            let own = it.color.unwrap_or(WHITE);
+            let d = pr.dist(p);
+            let g = if it.pattern != Pattern::None { pattern_eval(it.pattern, pr.local(p)).1 } else { 0.0 };
             if it.subtract {
                 let w = (0.5 + 0.5 * (-d - f) / k).clamp(0.0, 1.0);
-                if let Some(c) = it.color {
+                if let Some(c) = item_color(pr, p) {
                     col = mix4(col, c, w);
                 }
+                groove *= 1.0 - w;
                 f = -smin(-f, d, it.k.max(0.0));
             } else if f.is_infinite() {
-                col = own;
+                col = item_color(pr, p).unwrap_or(WHITE);
+                groove = g;
                 f = d;
             } else {
                 let w = (0.5 + 0.5 * (f - d) / k).clamp(0.0, 1.0);
-                col = mix4(col, own, w);
+                col = mix4(col, item_color(pr, p).unwrap_or(WHITE), w);
+                groove += (g - groove) * w;
                 f = smin(f, d, it.k.max(0.0));
             }
         }
-        vcol[vi] = col;
+        let n = normals[vi].normalized();
+        let mut light = 1.0 - 0.5 * groove * shade.cavity.max(0.4);
+        if shade.cavity > 0.0 && n.is_finite() {
+            // Distance-field occlusion: how much material crowds the vertex along its normal.
+            let (mut occ, mut wsum) = (0.0, 0.0);
+            for i in 1..=6 {
+                let delta = h * 1.6f64.powi(i);
+                let fd = field_at(prep, list, p + n * delta, 1e9);
+                let w = 1.0 / i as f64;
+                occ += w * ((delta - fd) / delta).clamp(0.0, 1.0);
+                wsum += w;
+            }
+            light *= (1.0 - shade.cavity * (occ / wsum) * 1.6).max(0.15);
+        }
+        if shade.ridge > 0.0 && ring_n[vi] > 0.0 && n.is_finite() {
+            let lap = ring[vi] / ring_n[vi] - p;
+            let lift = (shade.ridge * (-lap.dot(n) / (h * 0.35)).clamp(0.0, 1.0) * 0.6) as f32;
+            for c in col.iter_mut().take(3) {
+                *c += (1.0 - *c) * lift;
+            }
+        }
+        if let Some((size, amt)) = shade.mottle {
+            light *= 1.0 + amt * fbm(p / size.max(1e-6));
+        }
+        let l = light.clamp(0.0, 1.5) as f32;
+        vcol[vi] = [(col[0] * l).min(1.0), (col[1] * l).min(1.0), (col[2] * l).min(1.0), col[3]];
     }
     for face in out.faces.iter_mut() {
         face.colors = face.verts.iter().map(|&v| vcol[v]).collect();
-    }
-}
-
-/// Break checkerboard grid faces, which would give a dual edge four quads (non-manifold).
-fn resolve_ambiguous_faces(field: &mut [f32], nx: usize, ny: usize, nz: usize) {
-    let idx3 = |x: usize, y: usize, z: usize| (z * ny + y) * nx + x;
-    for _pass in 0..4 {
-        let mut changed = false;
-        for z in 0..nz - 1 {
-            for y in 0..ny - 1 {
-                for x in 0..nx - 1 {
-                    let faces = [
-                        [
-                            idx3(x, y, z),
-                            idx3(x + 1, y, z),
-                            idx3(x + 1, y + 1, z),
-                            idx3(x, y + 1, z),
-                        ],
-                        [
-                            idx3(x, y, z),
-                            idx3(x + 1, y, z),
-                            idx3(x + 1, y, z + 1),
-                            idx3(x, y, z + 1),
-                        ],
-                        [
-                            idx3(x, y, z),
-                            idx3(x, y + 1, z),
-                            idx3(x, y + 1, z + 1),
-                            idx3(x, y, z + 1),
-                        ],
-                    ];
-                    for f in faces {
-                        let s = [
-                            field[f[0]] < 0.0,
-                            field[f[1]] < 0.0,
-                            field[f[2]] < 0.0,
-                            field[f[3]] < 0.0,
-                        ];
-                        if s[0] == s[2] && s[1] == s[3] && s[0] != s[1] {
-                            let weakest = *f
-                                .iter()
-                                .min_by(|&&a, &&b| field[a].abs().total_cmp(&field[b].abs()))
-                                .unwrap_or(&f[0]);
-                            field[weakest] = if field[weakest] < 0.0 { 1e-6 } else { -1e-6 };
-                            changed = true;
-                        }
-                    }
-                }
-            }
-        }
-        if !changed {
-            break;
-        }
     }
 }
 
@@ -596,55 +977,65 @@ mod tests {
     use super::*;
     use crate::invariants::MeshInvariants;
 
+    fn item(shape: SdfShape, k: f64) -> SdfItem {
+        SdfItem { k, ..SdfItem::new(shape) }
+    }
+
+    fn check(m: &PolyMesh) {
+        let inv = MeshInvariants::compute(m);
+        assert!(inv.watertight && inv.non_manifold_edges == 0 && inv.non_manifold_verts == 0, "{inv:?}");
+    }
+
     #[test]
     fn blended_balls_are_watertight() {
+        let mut cut = item(SdfShape::Ball { c: Vec3::new(-0.9, 0.0, 0.0), r: 0.4 }, 0.2);
+        cut.subtract = true;
+        let items = vec![
+            item(SdfShape::Ball { c: Vec3::ZERO, r: 1.0 }, 0.0),
+            item(SdfShape::Ball { c: Vec3::new(1.4, 0.0, 0.0), r: 0.8 }, 0.5),
+            SdfItem {
+                color: Some([1.0, 0.0, 0.0, 1.0]),
+                ..item(
+                    SdfShape::Capsule { a: Vec3::new(0.0, 0.0, 0.5), b: Vec3::new(0.0, 0.0, 2.0), ra: 0.4, rb: 0.1 },
+                    0.3,
+                )
+            },
+            cut,
+        ];
+        let m = sculpt_mesh(&items, 0.0, 1, SculptShade::default(), 1).expect("sculpt");
+        check(&m);
+        assert!(m.signed_volume() > 4.0);
+    }
+
+    #[test]
+    fn patterns_cones_and_membranes_are_watertight() {
         let items = vec![
             SdfItem {
-                shape: SdfShape::Ball {
-                    c: Vec3::ZERO,
-                    r: 1.0,
-                },
-                subtract: false,
-                k: 0.0,
-                color: None,
-                paint: false,
+                pattern: Pattern::Scales { size: 0.15, depth: 0.03 },
+                ..item(SdfShape::Ellipsoid { c: Vec3::ZERO, r: Vec3::new(1.0, 0.7, 0.6), rot: Vec3::new(0.0, 0.0, 20.0) }, 0.0)
             },
-            SdfItem {
-                shape: SdfShape::Ball {
-                    c: Vec3::new(1.4, 0.0, 0.0),
-                    r: 0.8,
+            item(SdfShape::Cone { a: Vec3::new(0.0, 0.0, 0.4), b: Vec3::new(0.2, 0.0, 1.4), ra: 0.2, rb: 0.0 }, 0.05),
+            item(
+                SdfShape::Tri {
+                    a: Vec3::new(0.0, 0.3, 0.3),
+                    b: Vec3::new(1.5, 1.2, 0.8),
+                    c: Vec3::new(-0.5, 1.6, 0.6),
+                    t: 0.05,
+                    billow: 0.15,
                 },
-                subtract: false,
-                k: 0.5,
-                color: None,
-                paint: false,
-            },
+                0.1,
+            ),
             SdfItem {
-                shape: SdfShape::Capsule {
-                    a: Vec3::new(0.0, 0.0, 0.5),
-                    b: Vec3::new(0.0, 0.0, 2.0),
-                    ra: 0.4,
-                    rb: 0.1,
-                },
-                subtract: false,
-                k: 0.3,
-                color: Some([1.0, 0.0, 0.0, 1.0]),
-                paint: false,
-            },
-            SdfItem {
-                shape: SdfShape::Ball {
-                    c: Vec3::new(-0.9, 0.0, 0.0),
-                    r: 0.4,
-                },
-                subtract: true,
-                k: 0.2,
-                color: None,
-                paint: false,
+                pattern: Pattern::Bricks { size: 0.12, depth: 0.02 },
+                ..item(
+                    SdfShape::RoundBox { c: Vec3::new(0.0, 0.0, -0.8), half: Vec3::new(0.8, 0.4, 0.2), round: 0.02, rot: Vec3::ZERO },
+                    0.0,
+                )
             },
         ];
-        let m = sculpt_mesh(&items, 0.0, 1, 1).expect("sculpt");
-        let inv = MeshInvariants::compute(&m);
-        assert!(inv.watertight, "not watertight: {inv:?}");
-        assert!(m.signed_volume() > 4.0);
+        let shade = SculptShade { cavity: 0.5, ridge: 0.3, mottle: Some((0.3, 0.1)), max_faces: 60_000 };
+        let m = sculpt_mesh(&items, 0.012, 1, shade, 1).expect("sculpt");
+        check(&m);
+        assert!(m.faces.iter().all(|f| f.colors.len() == f.verts.len()));
     }
 }

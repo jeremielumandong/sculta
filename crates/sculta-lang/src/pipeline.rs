@@ -890,7 +890,7 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
         "revolve" => &["profile", "points", "pts", "segs", "segments", "rot", "rotate", "at", "center", "z0"],
         "arc_tube" => &["center", "at", "rx", "r_x", "rz", "r_z", "start", "start_deg", "a0", "end", "end_deg", "a1", "r", "tube_r", "radius", "segs", "segments", "arc_segs", "rot", "rotate", "z0"],
         "tube" => &["points", "pts", "r", "radius", "segs", "segments", "closed", "rot", "rotate", "at", "center", "z0"],
-        "sculpt" => &["shapes", "k", "blend", "cell", "res", "smooth", "rot", "rotate", "at", "center", "z0"],
+        "sculpt" => &["shapes", "k", "blend", "cell", "res", "smooth", "cavity", "ridge", "mottle", "faces", "rot", "rotate", "at", "center", "z0"],
         "extrude2d" => &["points", "pts", "z0", "z1", "holes", "rot", "rotate", "at", "center"],
         "pipe" | "hollow_cyl" => &["r_out", "ro", "outer", "r", "r_in", "ri", "inner", "h", "height", "len", "length", "segs", "segments", "axis", "rot", "rotate", "at", "center", "z0"],
         "loft" => &["sections", "profiles", "segs", "segments", "thickness", "t", "wall", "align", "exact", "rot", "rotate", "at", "center", "z0"],
@@ -2671,9 +2671,20 @@ impl<'a> Parser<'a> {
                 };
                 let k = num_kw(&["k", "blend"], 0.0)?;
                 let cell = num_kw(&["cell", "res"], 0.0)?;
-                let smooth = whole_count(num_kw(&["smooth"], 1.0)?, &ctx)?;
+                let smooth = whole_count(num_kw(&["smooth"], 0.0)?, &ctx)?;
                 let items = parse_sculpt_shapes(shapes, k, &ctx)?;
-                sculta_core::sdf::sculpt_mesh(&items, cell, smooth.min(8), op_id).map_err(|e| format!("{ctx}: {e}"))?
+                let mottle = match kw.get("mottle") {
+                    Some(Val::List(m)) if m.len() == 2 => Some((m[0].as_num(&ctx)?, m[1].as_num(&ctx)?)),
+                    Some(_) => return Err(format!("{ctx}: mottle expects (size, amount)")),
+                    None => None,
+                };
+                let shade = sculta_core::sdf::SculptShade {
+                    cavity: num_kw(&["cavity"], 0.0)?.clamp(0.0, 1.0),
+                    ridge: num_kw(&["ridge"], 0.0)?.clamp(0.0, 1.0),
+                    mottle,
+                    max_faces: whole_count(num_kw(&["faces"], 150_000.0)?, &ctx)?.clamp(1_000, 200_000),
+                };
+                sculta_core::sdf::sculpt_mesh(&items, cell, smooth.min(8), shade, op_id).map_err(|e| format!("{ctx}: {e}"))?
             }
             "tube" => {
                 let pts = kw
@@ -4034,7 +4045,7 @@ pub fn eval_pipe(scene: &mut Scene, src: &str) -> Result<(), String> {
 
 /// Parse `sculpt` shape tuples: `("ball"|"cap"|"ell"|"box"|"torus"|"chain", ...)`; `-` cuts, `~` paints.
 fn parse_sculpt_shapes(v: &Val, k_default: f64, ctx: &str) -> Result<Vec<sculta_core::sdf::SdfItem>, String> {
-    use sculta_core::sdf::{SdfItem, SdfShape};
+    use sculta_core::sdf::{Pattern, SdfItem, SdfShape};
     let Val::List(list) = v else {
         return Err(format!("{ctx}: sculpt expects a list of shape tuples like (\"ball\", x, y, z, r)"));
     };
@@ -4052,6 +4063,9 @@ fn parse_sculpt_shapes(v: &Val, k_default: f64, ctx: &str) -> Result<Vec<sculta_
         let kind = kind_raw.trim_start_matches(['-', '~']);
         let mut k = if paint { 0.0 } else { k_default };
         let mut color: Option<[f32; 4]> = None;
+        let mut color2: Option<[f32; 4]> = None;
+        let mut billow = 0.0;
+        let mut pattern = Pattern::None;
         let mut nums: Vec<f64> = Vec::new();
         let mut chain: Option<&Vec<Val>> = None;
         let mut j = 1;
@@ -4065,6 +4079,30 @@ fn parse_sculpt_shapes(v: &Val, k_default: f64, ctx: &str) -> Result<Vec<sculta_
                 Val::Str(s) if s == "c" || s == "color" => {
                     color = Some(parts.get(j + 1).ok_or(format!("{ictx}: \"c\" needs an (r, g, b) color"))?.as_rgba(&ictx)?);
                     j += 2;
+                    continue;
+                }
+                Val::Str(s) if s == "c2" || s == "color2" => {
+                    color2 = Some(parts.get(j + 1).ok_or(format!("{ictx}: \"c2\" needs an (r, g, b) color"))?.as_rgba(&ictx)?);
+                    j += 2;
+                    continue;
+                }
+                Val::Str(s) if s == "billow" => {
+                    billow = parts.get(j + 1).ok_or(format!("{ictx}: \"billow\" needs a value"))?.as_num(&ictx)?;
+                    j += 2;
+                    continue;
+                }
+                Val::Str(s) if s == "scales" || s == "bricks" || s == "noise" => {
+                    let size = parts.get(j + 1).ok_or(format!("{ictx}: \"{s}\" needs size, depth"))?.as_num(&ictx)?;
+                    let depth = parts.get(j + 2).ok_or(format!("{ictx}: \"{s}\" needs size, depth"))?.as_num(&ictx)?;
+                    if !(size > 0.0) {
+                        return Err(format!("{ictx}: \"{s}\" size must be > 0"));
+                    }
+                    pattern = match s.as_str() {
+                        "scales" => Pattern::Scales { size, depth },
+                        "bricks" => Pattern::Bricks { size, depth },
+                        _ => Pattern::Noise { size, depth },
+                    };
+                    j += 3;
                     continue;
                 }
                 Val::List(l) if kind == "chain" && chain.is_none() => chain = Some(l),
@@ -4084,7 +4122,7 @@ fn parse_sculpt_shapes(v: &Val, k_default: f64, ctx: &str) -> Result<Vec<sculta_
         };
         let v3 = |a: usize| Vec3::new(nums[a], nums[a + 1], nums[a + 2]);
         let rot_at = |a: usize| if nums.len() >= a + 3 { v3(a) } else { Vec3::ZERO };
-        let mut push = |shape: SdfShape, k: f64| out.push(SdfItem { shape, subtract, k, color, paint });
+        let mut push = |shape: SdfShape, k: f64| out.push(SdfItem { shape, subtract, k, color, color2, paint, pattern });
         match kind {
             "ball" | "sphere" => {
                 need(4, 4, "(x, y, z, r)")?;
@@ -4094,6 +4132,15 @@ fn parse_sculpt_shapes(v: &Val, k_default: f64, ctx: &str) -> Result<Vec<sculta_
                 need(7, 8, "(x0, y0, z0, x1, y1, z1, r0[, r1])")?;
                 let rb = if nums.len() == 8 { nums[7] } else { nums[6] };
                 push(SdfShape::Capsule { a: v3(0), b: v3(3), ra: nums[6], rb }, k);
+            }
+            "cone" | "spike" | "tooth" | "claw" => {
+                need(7, 8, "(x0, y0, z0, x1, y1, z1, r0[, r1=0])")?;
+                let rb = nums.get(7).copied().unwrap_or(0.0);
+                push(SdfShape::Cone { a: v3(0), b: v3(3), ra: nums[6], rb }, k);
+            }
+            "tri" | "membrane" => {
+                need(10, 10, "(x0, y0, z0, x1, y1, z1, x2, y2, z2, thickness)")?;
+                push(SdfShape::Tri { a: v3(0), b: v3(3), c: v3(6), t: nums[9], billow }, k);
             }
             "ell" | "ellipsoid" | "egg" => {
                 need(6, 9, "(x, y, z, rx, ry, rz[, rotx, roty, rotz])")?;
@@ -4129,7 +4176,7 @@ fn parse_sculpt_shapes(v: &Val, k_default: f64, ctx: &str) -> Result<Vec<sculta_
                 }
             }
             other => {
-                return Err(format!("{ictx}: unknown kind \"{other}\" (use ball, cap, ell, box, torus, chain; prefix - to cut, ~ to paint)"));
+                return Err(format!("{ictx}: unknown kind \"{other}\" (use ball, cap, cone, ell, box, torus, tri, chain; prefix - to cut, ~ to paint)"));
             }
         }
     }
