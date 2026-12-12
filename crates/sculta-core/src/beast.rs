@@ -136,7 +136,7 @@ struct Prop {
 
 fn props(s: Species) -> Prop {
     match s {
-        Species::Deer => Prop { body_len: 0.85, body_r: 0.235, neck_up: 55.0, neck_len: 0.4, head_len: 0.32, muzzle_r: 0.055, leg_r: 0.036, ear_len: 0.17, tail_len: 0.1, hooves: true },
+        Species::Deer => Prop { body_len: 0.74, body_r: 0.245, neck_up: 66.0, neck_len: 0.40, head_len: 0.34, muzzle_r: 0.064, leg_r: 0.042, ear_len: 0.17, tail_len: 0.22, hooves: true },
         Species::Horse => Prop { body_len: 0.95, body_r: 0.23, neck_up: 50.0, neck_len: 0.5, head_len: 0.4, muzzle_r: 0.06, leg_r: 0.045, ear_len: 0.09, tail_len: 0.55, hooves: true },
         Species::Dog => Prop { body_len: 0.85, body_r: 0.2, neck_up: 40.0, neck_len: 0.3, head_len: 0.3, muzzle_r: 0.06, leg_r: 0.05, ear_len: 0.12, tail_len: 0.4, hooves: false },
     }
@@ -153,7 +153,7 @@ pub fn build_beast(spec: &BeastSpec) -> Result<BeastOut, String> {
     let kb = if spec.k >= 0.0 { spec.k } else { h * 0.04 };
     let coat = spec.coat;
     let belly = spec.belly.unwrap_or(mix(coat, [0.92, 0.86, 0.74, 1.0], 0.55));
-    let fur = |size: f64| if spec.fur { Pattern::Noise { size: size * h, depth: size * 0.12 * h } } else { Pattern::None };
+    let fur = |size: f64| if spec.fur { Pattern::Noise { size: size * h, depth: size * 0.05 * h } } else { Pattern::None };
     let mut g = G { items: Vec::new(), base: spec.base, face: spec.facing.to_radians() };
     let mut marks: Vec<(&'static str, Vec3)> = Vec::new();
 
@@ -195,6 +195,8 @@ pub fn build_beast(spec: &BeastSpec) -> Result<BeastOut, String> {
         g.cap(j1, j2, lr * 1.25, lr * 0.95, kb * 0.3, Some(coat));
         g.ball(j2, lr * 1.05, kb * 0.2, Some(coat));
         g.cap(j2, fet, lr * 0.85, lr * 0.8, kb * 0.2, Some(mix(coat, belly, 0.2)));
+        // Pale sock above the hoof.
+        g.cap(fet + Vec3::new(0.0, 0.0, 0.05 * h), fet, lr * 0.95, lr * 1.0, lr * 0.3, Some(belly)).paint = true;
         if p.hooves {
             g.ball(fet, lr * 0.95, kb * 0.1, Some(mix(coat, spec.hooves, 0.4)));
             let it = g.cone(fet + Vec3::new(0.0, -0.005 * h, -0.01 * h), Vec3::new(foot.x, foot.y - 0.025 * h, 0.0), lr * 0.9, lr * 1.15, kb * 0.05, Some(spec.hooves));
@@ -220,18 +222,41 @@ pub fn build_beast(spec: &BeastSpec) -> Result<BeastOut, String> {
     let nl = p.neck_len * h;
     let n1 = n0 + ndir * (nl * 0.55);
     let n2 = n0 + ndir * nl;
-    let it = g.cap(n0, n1, br * 0.62, br * 0.45, kb * 1.2, Some(coat));
+    let it = g.cap(n0, n1, br * 0.66, br * 0.5, kb * 1.2, Some(coat));
     it.pattern = fur(0.05);
     let it = g.cap(n1, n2, br * 0.45, br * 0.36, kb * 0.8, Some(coat));
     it.pattern = fur(0.05);
     if let Some(rc) = spec.ruff {
-        // Shaggy throat and chest ruff.
+        // Shaggy throat and chest ruff: soft base plus overlapping pointed tufts hanging down.
         let it = g.ell(n0 + ndir * (nl * 0.35) + Vec3::new(0.0, -br * 0.3, -br * 0.15), Vec3::new(br * 0.5, br * 0.42, nl * 0.4), Vec3::new(-(90.0 - p.neck_up), 0.0, 0.0), kb * 1.5, Some(rc));
-        it.pattern = Pattern::Folds { size: 0.025 * h, depth: 0.005 * h };
-        it.dir = Some(-Vec3::Z);
+        it.pattern = fur(0.04);
         let it = g.ell(Vec3::new(0.0, -half * 0.95, body_z - br * 0.1), Vec3::new(br * 0.6, br * 0.35, br * 0.65), Vec3::ZERO, kb * 1.5, Some(rc));
-        it.pattern = Pattern::Folds { size: 0.025 * h, depth: 0.005 * h };
-        it.dir = Some(-Vec3::Z);
+        it.pattern = fur(0.04);
+        // Cream bib painted under the tufts so blended colours stay pale.
+        let fwd0 = Vec3::new(0.0, -up.sin(), -up.cos());
+        g.cap(n0 + fwd0 * (br * 0.4), n2 + fwd0 * (br * 0.3), br * 0.45, br * 0.3, br * 0.2, Some(rc)).paint = true;
+        g.ell(Vec3::new(0.0, -half * 0.75, body_z - br * 0.1), Vec3::new(br * 0.85, br * 0.6, br * 0.8), Vec3::ZERO, br * 0.2, Some(rc)).paint = true;
+        // Tufts sit on the throat and chest surface (front of the neck axis), blended in, tips hanging down.
+        let tl = br * 0.57;
+        let fwd = Vec3::new(0.0, -up.sin(), -up.cos());
+        for row in 0..5 {
+            let f = row as f64 / 4.0;
+            let (c, rad) = if row < 3 {
+                (n0 + ndir * (nl * (0.75 - 0.3 * row as f64)), br * (0.62 + 0.15 * f))
+            } else {
+                (Vec3::new(0.0, -half * 0.55, body_z - br * (-0.24 + 1.35 * (f - 0.5))), br * 0.95)
+            };
+            let n = 3 + row.min(2);
+            for i in 0..n {
+                let a = (i as f64 / (n - 1) as f64 - 0.5) * if row < 3 { 1.9 } else { 2.05 };
+                let nrm = (fwd * a.cos() + Vec3::new(a.sin(), 0.0, 0.0)).normalized();
+                let nrm = if row < 3 { nrm } else { Vec3::new(a.sin(), -a.cos(), 0.0) };
+                let at = c + nrm * (rad * if row < 3 { 0.72 } else { 0.9 });
+                let tip = at + nrm * (tl * 0.42) + Vec3::new(0.0, 0.0, -tl * (0.63 + 0.59 * a.cos()));
+                let col = mix(rc, [1.0, 0.98, 0.93, 1.0], if (i + row) % 2 == 0 { 0.15 } else { 0.4 });
+                g.leaf(at, tip, tl * 0.89, tl * 0.31, 0.07, nrm, kb * 0.4, Some(col));
+            }
+        }
     }
     if let Some(mc) = spec.mane {
         let it = g.cap(n0 + Vec3::new(0.0, br * 0.3, br * 0.45), n2 + Vec3::new(0.0, br * 0.3, br * 0.2), br * 0.16, br * 0.12, kb * 0.4, Some(mc));
@@ -242,20 +267,21 @@ pub fn build_beast(spec: &BeastSpec) -> Result<BeastOut, String> {
     let turn = spec.head_turn.to_radians();
     let hl = p.head_len * h;
     let hp = |q: Vec3| -> Vec3 { q.rotate_z(turn) + n2 };
-    let skull_r = hl * 0.34;
+    let skull_r = hl * 0.38;
     let skull = hp(Vec3::new(0.0, -hl * 0.12, skull_r * 0.55));
     let it = g.ell(skull, Vec3::new(skull_r * 0.95, skull_r * 1.1, skull_r), Vec3::ZERO, kb * 0.6, Some(coat));
     it.pattern = fur(0.03);
-    let snout = hp(Vec3::new(0.0, -hl * 0.88, -hl * 0.05));
+    let snout = hp(Vec3::new(0.0, -hl * 0.78, -hl * 0.06));
     let mr = p.muzzle_r * h;
     g.cap(skull + Vec3::new(0.0, -skull_r * 0.3, -skull_r * 0.1).rotate_z(turn), snout, skull_r * 0.72, mr, kb * 0.5, Some(coat));
-    g.ball(snout + Vec3::new(0.0, -mr * 0.35, mr * 0.15).rotate_z(turn), mr * 0.72, kb * 0.15, Some(spec.nose));
+    g.ball(snout + Vec3::new(0.0, -mr * 0.7, mr * 0.32).rotate_z(turn), mr * 0.56, kb * 0.15, Some(spec.nose));
     // Pale muzzle band and chin.
-    g.cap(snout + Vec3::new(0.0, hl * 0.08, -mr * 0.5).rotate_z(turn), snout + Vec3::new(0.0, 0.0, -mr * 0.6).rotate_z(turn), mr * 0.9, mr * 0.8, mr * 0.3, Some(belly)).paint = true;
+    g.cap(snout + Vec3::new(0.0, hl * 0.08, -mr * 0.5).rotate_z(turn), snout + Vec3::new(0.0, 0.0, -mr * 0.6).rotate_z(turn), mr * 1.12, mr * 1.1, mr * 0.18, Some(belly)).paint = true;
     for s in [1.0f64, -1.0] {
         let e = hp(Vec3::new(s * skull_r * 0.78, -hl * 0.28, skull_r * 0.7));
+        g.ball(e, skull_r * 0.29, kb * 0.13, Some(mix(coat, belly, 0.75))).paint = true;
         g.ball(e, skull_r * 0.2, kb * 0.05, Some(spec.eyes));
-        g.ball(e + Vec3::new(0.0, -skull_r * 0.06, skull_r * 0.08).rotate_z(turn), skull_r * 0.06, 0.0, Some([0.95, 0.95, 0.95, 1.0])).paint = true;
+        g.ball(e + Vec3::new(s * skull_r * 0.12, -skull_r * 0.13, skull_r * 0.085).rotate_z(turn), skull_r * 0.06, 0.0, Some([0.95, 0.95, 0.95, 1.0])).paint = true;
         // Ears sweep out and back from the top of the skull.
         let ea = hp(Vec3::new(s * skull_r * 0.6, -hl * 0.02, skull_r * 1.25));
         let eb = ea + Vec3::new(s * p.ear_len * h * 0.92, p.ear_len * h * 0.12, p.ear_len * h * 0.3).rotate_z(turn);
@@ -266,7 +292,7 @@ pub fn build_beast(spec: &BeastSpec) -> Result<BeastOut, String> {
     marks.push(("nose", g.w(snout)));
 
     if let Some(ac) = spec.antlers {
-        // Main beam sweeps up, out and back, then curls forward; tines rise from its front side.
+        // A rising beam sweeps back far enough to separate the tines in profile.
         let al = 0.5 * h * spec.antler_size;
         let ar = 0.035 * h * spec.antler_size.sqrt();
         for s in [1.0f64, -1.0] {
@@ -274,9 +300,9 @@ pub fn build_beast(spec: &BeastSpec) -> Result<BeastOut, String> {
             let pts: Vec<Vec3> = (0..=6)
                 .map(|i| {
                     let t = i as f64 / 6.0;
-                    let out = s * al * (0.85 * t - 0.3 * t * t);
-                    let back = al * (0.45 * t - 0.55 * t * t);
-                    hp(Vec3::new(0.0, 0.0, 0.0)) + (Vec3::new(out, back, al * (0.35 * t + 0.5 * t * t)) + (root - hp(Vec3::ZERO)).rotate_z(-turn)).rotate_z(turn)
+                    let out = s * al * (1.12 * t - 0.38 * t * t * t);
+                    let back = al * (0.5 * t + 0.18 * t * t);
+                    root + Vec3::new(out, back, al * (0.42 * t + 0.46 * t * t * t)).rotate_z(turn)
                 })
                 .collect();
             g.ball(pts[0], ar * 1.35, kb * 0.2, Some(mix(ac, [0.35, 0.28, 0.2, 1.0], 0.5)));
@@ -286,14 +312,20 @@ pub fn build_beast(spec: &BeastSpec) -> Result<BeastOut, String> {
             }
             let n = spec.tines.clamp(1, 7) as usize;
             for ti in 0..n {
-                let t = 0.18 + 0.75 * ti as f64 / n as f64;
+                let t = 0.14 + 0.83 * ti as f64 / n as f64;
                 let fi = t * 6.0;
                 let (i0, f) = (fi.floor() as usize, fi.fract());
                 let at = pts[i0.min(5)] + (pts[(i0 + 1).min(6)] - pts[i0.min(5)]) * f;
                 let len = al * (0.38 - 0.14 * (t - 0.5).abs()) * if ti == 0 { 0.8 } else { 1.0 };
-                let dir = Vec3::new(-s * 0.12, -0.45, 1.0).rotate_z(turn).normalized();
-                let mid = at + dir * (len * 0.55) + Vec3::new(0.0, 0.0, len * 0.12);
-                let tip = at + dir * len + Vec3::new(0.0, len * 0.2, len * 0.1).rotate_z(turn);
+                // Brow tine points forward; upper tines rise forward-up and splay inward/outward alternately.
+                let dir = match ti {
+                    0 => Vec3::new(s * 0.08, -1.0, 0.76),
+                    i if i % 2 == 1 => Vec3::new(-s * 0.25, -0.48, 1.0),
+                    _ => Vec3::new(s * 0.72, -0.14, 0.9),
+                };
+                let dir = dir.rotate_z(turn).normalized();
+                let mid = at + dir * (len * 0.55) + Vec3::new(0.0, -len * 0.06, -len * 0.04).rotate_z(turn);
+                let tip = at + dir * len + Vec3::new(0.0, len * 0.12, len * 0.15).rotate_z(turn);
                 let tr = ar * (0.8 - 0.25 * t);
                 g.cap(at, mid, tr, tr * 0.7, ar * 0.25, Some(ac));
                 g.cap(mid, tip, tr * 0.7, tr * 0.25, 0.0, Some(mix(ac, [0.95, 0.92, 0.85, 1.0], 0.4)));
@@ -305,13 +337,13 @@ pub fn build_beast(spec: &BeastSpec) -> Result<BeastOut, String> {
     // Tail: deer have a short flag with a pale underside; horses a long fall of hair.
     if spec.tail > 0.0 {
         let tl = p.tail_len * h * spec.tail;
-        let t0 = Vec3::new(0.0, half * 0.98, body_z + br * 0.45);
-        let t1 = t0 + Vec3::new(0.0, tl * 0.4, tl * if spec.species == Species::Deer { 0.2 } else { -0.3 });
-        let t2 = t1 + Vec3::new(0.0, tl * 0.2, -tl * 0.8);
-        let tc = if spec.species == Species::Horse { spec.mane.unwrap_or(coat) } else { coat };
-        let it = g.cap(t0, t1, br * 0.2, br * 0.16, kb * 0.5, Some(tc));
+        let t0 = Vec3::new(0.0, half * 0.6 + br * 0.8, body_z + br * 0.45);
+        let t1 = t0 + Vec3::new(0.0, tl * 0.36, tl * if spec.species == Species::Deer { -0.08 } else { -0.3 });
+        let t2 = t1 + Vec3::new(0.0, tl * 0.2, -tl * 0.95);
+        let tc = match spec.species { Species::Horse => spec.mane.unwrap_or(coat), Species::Deer => belly, Species::Dog => coat };
+        let it = g.cap(t0, t1, br * 0.24, br * 0.22, kb * 0.5, Some(tc));
         it.pattern = Pattern::Folds { size: 0.02 * h, depth: 0.006 * h };
-        let it = g.cap(t1, t2, br * 0.16, br * if spec.species == Species::Horse { 0.18 } else { 0.08 }, kb * 0.3, Some(tc));
+        let it = g.cap(t1, t2, br * 0.22, br * if spec.species == Species::Horse { 0.18 } else { 0.08 }, kb * 0.3, Some(tc));
         it.pattern = Pattern::Folds { size: 0.02 * h, depth: 0.006 * h };
         if spec.species == Species::Deer {
             g.cap(t0 + Vec3::new(0.0, 0.01 * h, -0.02 * h), t2, br * 0.18, br * 0.1, br * 0.1, Some(belly)).paint = true;

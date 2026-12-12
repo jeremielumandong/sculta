@@ -1677,69 +1677,58 @@ impl<'a> Parser<'a> {
                 ))
             }
         }
-        match self.bump() {
-            Tok::Ident(ref s) if s == "range" => {}
-            other => {
-                return Err(format!(
-                    "{ctx}: expected 'range(...)' after 'in', got {}",
-                    other.describe()
-                ))
+        // `in range(...)` counts; any other expression must evaluate to a list whose items are iterated.
+        let is_range = matches!(self.peek(), Tok::Ident(s) if s == "range") && matches!(self.toks.get(self.pos + 1).map(|t| &t.0), Some(Tok::LParen));
+        let iter_vals: Vec<Val> = if is_range {
+            self.bump();
+            let (r_pos, r_kw) = self.parse_call_args()?;
+            if !r_kw.is_empty() {
+                return Err(format!("{ctx}: range() accepts positional arguments only"));
             }
-        }
-        let (r_pos, r_kw) = self.parse_call_args()?;
-        if !r_kw.is_empty() {
-            return Err(format!("{ctx}: range() accepts positional arguments only"));
-        }
-        let (start, stop, step) = match r_pos.len() {
-            1 => (0i64, whole_int(r_pos[0].as_num(&ctx)?, &ctx)?, 1i64),
-            2 => (
-                whole_int(r_pos[0].as_num(&ctx)?, &ctx)?,
-                whole_int(r_pos[1].as_num(&ctx)?, &ctx)?,
-                1i64,
-            ),
-            3 => (
-                whole_int(r_pos[0].as_num(&ctx)?, &ctx)?,
-                whole_int(r_pos[1].as_num(&ctx)?, &ctx)?,
-                whole_int(r_pos[2].as_num(&ctx)?, &ctx)?,
-            ),
-            n => return Err(format!("{ctx}: range() takes 1 to 3 arguments, got {n}")),
+            let (start, stop, step) = match r_pos.len() {
+                1 => (0i64, whole_int(r_pos[0].as_num(&ctx)?, &ctx)?, 1i64),
+                2 => (whole_int(r_pos[0].as_num(&ctx)?, &ctx)?, whole_int(r_pos[1].as_num(&ctx)?, &ctx)?, 1i64),
+                3 => (
+                    whole_int(r_pos[0].as_num(&ctx)?, &ctx)?,
+                    whole_int(r_pos[1].as_num(&ctx)?, &ctx)?,
+                    whole_int(r_pos[2].as_num(&ctx)?, &ctx)?,
+                ),
+                n => return Err(format!("{ctx}: range() takes 1 to 3 arguments, got {n}")),
+            };
+            if step == 0 {
+                return Err(format!("{ctx}: range() step must not be 0"));
+            }
+            let (start, stop, step) = (i128::from(start), i128::from(stop), i128::from(step));
+            let distance = ((stop - start) * step.signum()).max(0);
+            let count = (distance + step.abs() - 1) / step.abs();
+            if count > MAX_COMP_ITERS as i128 {
+                return Err(format!("{ctx}: range count ({count}) exceeds limit ({MAX_COMP_ITERS})"));
+            }
+            (0..count).map(|i| Val::Num((start + i * step) as f64)).collect()
+        } else {
+            match self.parse_pipe()? {
+                Val::List(v) => v,
+                _ => return Err(format!("{ctx}: expected range(...) or a list after 'in'")),
+            }
         };
-        if step == 0 {
-            return Err(format!("{ctx}: range() step must not be 0"));
+        if iter_vals.len() > MAX_COMP_ITERS {
+            return Err(format!("{ctx}: list has {} items, over the limit ({MAX_COMP_ITERS})", iter_vals.len()));
         }
         self.expect(&Tok::RBracket)?;
         let after_bracket = self.pos;
-
-        let count_i64: i64 = if step > 0 {
-            if stop <= start {
-                0
-            } else {
-                (stop - start + step - 1) / step
-            }
-        } else if stop >= start {
-            0
-        } else {
-            (start - stop + (-step) - 1) / (-step)
-        };
-        if count_i64 as usize > MAX_COMP_ITERS {
-            return Err(format!(
-                "{ctx}: range count ({count_i64}) exceeds limit ({MAX_COMP_ITERS})"
-            ));
-        }
-        let count = count_i64 as usize;
+        let count = iter_vals.len();
 
         let prev_var = self.vars.get(&var_name).cloned();
         let eval_res: Result<Vec<Val>, String> = (|| {
             let mut out = Vec::with_capacity(count);
-            for idx in 0..count {
+            for value in iter_vals {
                 self.comp_steps += 1;
                 if self.comp_steps > MAX_TOTAL_COMP_STEPS {
                     return Err(format!(
                         "{ctx}: total list comprehension iterations exceed limit ({MAX_TOTAL_COMP_STEPS})"
                     ));
                 }
-                let cur_val = start + (idx as i64) * step;
-                self.vars.insert(var_name.clone(), Val::Num(cur_val as f64));
+                self.vars.insert(var_name.clone(), value);
                 self.pos = body_start;
                 let item = self.parse_pipe()?;
                 if self.pos != for_pos {
@@ -4205,7 +4194,7 @@ fn parse_sculpt_shapes(
                     j += 3;
                     continue;
                 }
-                Val::Str(s) if matches!(s.as_str(), "scales" | "plates" | "veins" | "bricks" | "noise" | "folds" | "leaves" | "stones" | "planks") => {
+                Val::Str(s) if matches!(s.as_str(), "scales" | "plates" | "veins" | "bricks" | "noise" | "folds" | "leaves" | "stones" | "planks" | "shingles" | "tiles") => {
                     let size = parts.get(j + 1).ok_or(format!("{ictx}: \"{s}\" needs size, depth"))?.as_num(&ictx)?;
                     let depth = parts.get(j + 2).ok_or(format!("{ictx}: \"{s}\" needs size, depth"))?.as_num(&ictx)?;
                     if !(size > 0.0) {
@@ -4220,6 +4209,7 @@ fn parse_sculpt_shapes(
                         "leaves" => Pattern::Leaves { size, depth },
                         "stones" => Pattern::Stones { size, depth },
                         "planks" => Pattern::Planks { size, depth },
+                        "shingles" | "tiles" => Pattern::Shingles { size, depth },
                         _ => Pattern::Noise { size, depth },
                     };
                     j += 3;
@@ -4246,6 +4236,12 @@ fn parse_sculpt_shapes(
             out.push(SdfItem { shape, subtract, k, color, color2, paint, pattern, dir, shell, open, trim, trim_runes, motif })
         };
         match kind {
+            "arch" => {
+                need(6, 8, "(x, y, z, width, depth, height[, frame, yaw_deg])")?;
+                let frame = nums.get(6).copied().unwrap_or(0.0);
+                let rot = Vec3::Z * nums.get(7).copied().unwrap_or(0.0);
+                push(SdfShape::Arch { c: v3(0), half: v3(3) * 0.5, frame, rot }, k);
+            }
             "ball" | "sphere" => {
                 need(4, 4, "(x, y, z, r)")?;
                 push(SdfShape::Ball { c: v3(0), r: nums[3] }, k);
@@ -4319,34 +4315,45 @@ fn parse_sculpt_shapes(
                     push(SdfShape::Capsule { a: p0, b: p1, ra: r0, rb: r1 }, if si == 0 { k } else { k.min(r0 * 0.6) });
                 }
                 if let Some((fs, fc, fc2)) = foliage {
-                    // Leafy clumps at every twig tip, lumpier where neighbors overlap.
-                    for (ti, tp) in tips.iter().enumerate() {
-                        let jit = |s: u64| g.rnd(ti as u64 + 911, s) - 0.5;
-                        let r = fs * (0.8 + 0.4 * g.rnd(ti as u64 + 37, 9));
-                        let c = *tp + Vec3::new(jit(1), jit(2), jit(3) + 0.25) * fs;
+                    // Layered leaf pads at every twig tip: a flattened crown pad with lobes drooping around it,
+                    // shaded dark underneath to light on top.
+                    let mut pad = |c: Vec3, r: f64, fl: f64| {
                         out.push(SdfItem {
-                            shape: SdfShape::Ellipsoid { c, r: Vec3::new(r, r, r * 0.8), rot: Vec3::ZERO },
+                            shape: SdfShape::Ellipsoid { c, r: Vec3::new(r, r, r * fl), rot: Vec3::ZERO },
                             subtract: false,
-                            k: fs * 0.45,
+                            k: fs * 0.35,
                             color: Some(fc),
                             color2: fc2,
                             paint: false,
-                            pattern: Pattern::Leaves { size: fs * 0.22, depth: fs * 0.09 },
-                            dir: None,
+                            pattern: Pattern::Leaves { size: fs * 0.36, depth: fs * 0.1 },
+                            dir: Some(Vec3::Z),
                             shell: 0.0,
                             open: 0.0,
                             trim: None,
                             trim_runes: false,
                             motif: None,
                         });
+                    };
+                    for (ti, tp) in tips.iter().enumerate() {
+                        let jit = |s: u64| g.rnd(ti as u64 + 911, s) - 0.5;
+                        let r = fs * (0.85 + 0.35 * g.rnd(ti as u64 + 37, 9));
+                        let c = *tp + Vec3::new(jit(1) * 0.6, jit(2) * 0.6, 0.15 + jit(3) * 0.4) * fs;
+                        pad(c, r * 1.1, 0.55);
+                        let a0 = g.rnd(ti as u64 + 5, 4) * std::f64::consts::TAU;
+                        for li in 0..3 {
+                            let a = a0 + li as f64 * 2.1;
+                            pad(c + Vec3::new(a.cos() * r * 0.85, a.sin() * r * 0.85, -r * 0.3), r * 0.62, 0.6);
+                        }
                     }
                 }
             }
             "spiral" | "helix" => {
-                need(9, 10, "(x0, y0, z0, x1, y1, z1, R, r, turns[, phase_deg])")?;
+                need(9, 12, "(x0, y0, z0, x1, y1, z1, R, r, turns[, phase_deg, end_R, end_r])")?;
                 let (a, b) = (v3(0), v3(3));
                 let (big_r, r, turns) = (nums[6], nums[7], nums[8]);
                 let phase = nums.get(9).copied().unwrap_or(0.0).to_radians();
+                let end_big = nums.get(10).copied().unwrap_or(big_r);
+                let end_r = nums.get(11).copied().unwrap_or(r);
                 let ax = b - a;
                 if ax.len() < 1e-9 || !(turns.abs() > 0.0) {
                     return Err(format!("{ictx}: spiral needs two different end points and turns != 0"));
@@ -4358,11 +4365,12 @@ fn parse_sculpt_shapes(
                 let n = ((turns.abs() * 18.0).ceil() as usize).clamp(6, 720);
                 let pt = |t: f64| {
                     let th = phase + std::f64::consts::TAU * turns * t;
-                    a + ax * t + (e1 * th.cos() + e2 * th.sin()) * big_r
+                    let offset = big_r + t * (end_big - big_r);
+                    (a + ax * t + (e1 * th.cos() + e2 * th.sin()) * offset, r + t * (end_r - r))
                 };
                 for si in 0..n {
-                    let (p0, p1) = (pt(si as f64 / n as f64), pt((si + 1) as f64 / n as f64));
-                    push(SdfShape::Capsule { a: p0, b: p1, ra: r, rb: r }, if si == 0 { k } else { 0.0 });
+                    let ((a, ra), (b, rb)) = (pt(si as f64 / n as f64), pt((si + 1) as f64 / n as f64));
+                    push(SdfShape::Capsule { a, b, ra, rb }, if si == 0 { k } else { 0.0 });
                 }
             }
             "chain" => {
@@ -4386,7 +4394,7 @@ fn parse_sculpt_shapes(
                 }
             }
             other => {
-                return Err(format!("{ictx}: unknown kind \"{other}\" (use ball, cap, cone, ell, box, torus, tri, chain, spiral, leaf, gem, branch, figure, head; prefix - to cut, ~ to paint)"));
+                return Err(format!("{ictx}: unknown kind \"{other}\" (use ball, cap, cone, ell, box, arch, torus, tri, chain, spiral, leaf, gem, branch, plant, beast, figure, head; prefix - to cut, ~ to paint)"));
             }
         }
     }
@@ -4587,6 +4595,7 @@ fn parse_figure(parts: &[Val], head_only: bool, k_default: f64, ctx: &str) -> Re
             }
             "beard" => spec.beard = Some(col()?),
             "beard_len" => spec.beard_len = v.as_num(ctx)?,
+            "beard_w" | "beard_width" => spec.beard_w = v.as_num(ctx)?,
             "top" | "shirt" | "tunic" => spec.top = Some(col()?),
             "sleeves" => {
                 spec.sleeves = match v.as_str(ctx)? {

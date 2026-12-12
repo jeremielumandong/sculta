@@ -373,3 +373,29 @@ fn the_grammar_accepts_percent_and_the_new_calls() {
     assert!(SPEC_PIPE_GBNF.contains(r#"mul-expr   ::= unary-expr (ws ("*" | "/" | "%") ws unary-expr)*"#));
     assert!(SPEC_PIPE_GBNF.contains(r#"call       ::= ident "(" ws-nl arg-list? ws-nl ")""#));
 }
+
+#[test]
+fn comprehension_iterates_a_list_like_range() {
+    let a = run("p = box(1, 1, 1, at=[(x, 0, 0) for x in [0, 2, 5]])").unwrap();
+    let b = run("p = box(1, 1, 1, at=[(i * i * 0.5 + i * 1.5, 0, 0) for i in range(3)])").unwrap();
+    assert_eq!(a.get_part("p").unwrap().verts, b.get_part("p").unwrap().verts);
+    assert_num_in("x=9\np=box(1,1,1,at=[(x,0,0) for x in [0,2,5]])\nv=x", 9.0);
+    assert!(err("p = box(1, 1, 1, at=[(x, 0, 0) for x in 3])").contains("expected range(...) or a list after 'in'"));
+}
+
+#[test]
+fn shingled_roof_cone_is_watertight() {
+    let s = run("roof = sculpt([(\"cone\", 0,0,10, 0,0,0, 0.3,8, \"shingles\",1.2,0.4, \"dir\",(0,0,1))], cell=0.15)").unwrap();
+    let inv = sculta_core::MeshInvariants::compute(s.get_part("roof").unwrap());
+    assert!(inv.watertight && inv.non_manifold_edges == 0 && inv.non_manifold_verts == 0);
+}
+
+#[test]
+fn tiled_arch_and_tapered_spiral() {
+    let s = run(r#"wall = sculpt([("arch",0,0,0,4,1,6,0.5,45,"tiles",1,0.1,"dir",(0,0,1))],cell=0.15)
+wrap = sculpt([("spiral",0,0,0,0,0,8,2,0.6,1,0,0.8,0.25)],cell=0.1)"#).unwrap();
+    for name in ["wall", "wrap"] {
+        assert!(sculta_core::MeshInvariants::compute(s.get_part(name).unwrap()).watertight);
+    }
+    assert!(err(r#"a=sculpt([("arch",0,0,0,4,1,6,2)])"#).contains("frame"));
+}

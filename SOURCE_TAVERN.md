@@ -37,3 +37,17 @@ separate program. All changes are released under the same license.
   `"straps"`, `"motif"`, sized `"hood"`; nested shape lists flatten (comprehensions). Painted trim/motif
   edges are antialiased; the preview interpolates vertex colors per corner under warm/cool/rim studio
   lights. Per-part face budget 600k and narrow-band block cap 150k.
+- `sculpt` v7 improves procedural miniatures and scenery.
+  - `arch(x,y,z,width,depth,height[,frame,yaw_deg])` in a sculpt tuple creates a round-headed panel,
+    opening (`-arch`), or open-bottom frame. Use `"shingles",size,depth` (alias `"tiles"`) with
+    uphill `"dir"` for staggered rows on panels and complete courses around conical roofs.
+  - With `"dir"`, balls and ellipsoids interpolate `c` to `c2` across their projected extent in world
+    space. Gems grade from base to tip. Optional final winding and tube radii after the phase of a
+    spiral allow tapered roots and wraps.
+  - Branch tips grow layered foliage pads. Plant builders shape upright fans, alternating fronds,
+    lavender whorls and raised flower heads. Deer have compact proportions, contrasting socks and
+    muzzles, layered ruffs, and antlers that spread in both front and side views.
+  - Figures gain `"beard_w"`, draped hood folds, boot soles and trim that repeats evenly around
+    the hem. Sculpting caches blade frames and culls nonintersecting shapes per grid scanline.
+  - List comprehensions accept explicit values, e.g. `[win(a) for a in [-0.95,0.9]]`, under the
+    existing iteration limits. The language card and constrained decoding grammar reflect this.

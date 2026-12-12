@@ -47,6 +47,8 @@ pub struct FigureSpec {
     pub hair_style: HairStyle,
     pub beard: Option<Rgba>,
     pub beard_len: f64,
+    /// Beard width multiplier; above 1 adds side lobes (wizards, dwarves).
+    pub beard_w: f64,
     pub top: Option<Rgba>,
     pub sleeves: Sleeves,
     pub bottom: Option<Rgba>,
@@ -99,6 +101,7 @@ impl FigureSpec {
             hair_style: HairStyle::Short,
             beard: None,
             beard_len: 0.45,
+            beard_w: 1.0,
             top: None,
             sleeves: Sleeves::Long,
             bottom: None,
@@ -271,8 +274,12 @@ pub fn build_figure(spec: &FigureSpec) -> Result<FigureOut, String> {
                 let top_z = 0.21 * b;
                 let tt = ((top_z - ankle.z) / (knee.z - ankle.z).max(1e-9)).clamp(0.0, 1.0);
                 let btop = ankle + (knee - ankle) * tt;
-                g.cap(ankle, btop, 0.034 * b, 0.05 * b, kb * 0.3, Some(bc));
-                g.cap(btop - (btop - ankle).normalized() * 0.012 * b, btop, 0.056 * b, 0.056 * b, kb * 0.15, Some(shade(bc, 0.8)));
+                g.cap(ankle, btop, 0.042 * b, 0.054 * b, kb * 0.3, Some(bc));
+                // Chunky toe and a turned-down cuff.
+                g.cap(foot_c - toe_dir * 0.03 * b, foot_c + toe_dir * 0.075 * b, 0.038 * b, 0.032 * b, kb * 0.4, Some(bc));
+                let sole = foot_c + toe_dir * (0.012 * b) - Vec3::Z * (0.029 * b);
+                g.push(SdfShape::RoundBox { c: g.w(sole), half: Vec3::new(0.041, 0.092, 0.011) * b, round: 0.009 * b, rot: Vec3::new(0.0, 0.0, spec.facing + s * 6.8) }, kb * 0.08, Some(shade(bc, 0.62)));
+                g.cap(btop - (btop - ankle).normalized() * 0.03 * b, btop, 0.064 * b, 0.06 * b, kb * 0.15, Some(shade(bc, 1.12)));
                 for f in [0.3, 0.62] {
                     let c0 = ankle + (btop - ankle) * f;
                     let d = (btop - ankle).normalized() * 0.006 * b;
@@ -364,6 +371,7 @@ pub fn build_figure(spec: &FigureSpec) -> Result<FigureOut, String> {
                 it.shell = 0.012 * b;
                 it.pattern = cloth_folds(0.035 * b, 0.006 * b);
                 it.trim = spec.trim.map(|c| (0.012 * b * tw, c));
+                it.motif = spec.motif.map(|m| (m, 0.043 * b, 0.08 * b, spec.trim.unwrap_or(rgb(0.85, 0.64, 0.3))));
             }
             let hand_col = spec.gloves.unwrap_or(skin);
             hand(&mut g, wrist, fdir, nrm, s, hand_len, grip, hand_col);
@@ -375,24 +383,31 @@ pub fn build_figure(spec: &FigureSpec) -> Result<FigureOut, String> {
         let hem = if spec.hem >= 0.0 { spec.hem * b } else { 0.05 * b };
         if let Some(c) = spec.skirt {
             let it = g.cone(Vec3::new(0.0, 0.0, 0.68 * b), Vec3::new(0.0, 0.01 * b, hem + 0.01 * b), skirt_r * 0.85, skirt_r + 0.03 * b, kb * 0.6, Some(c));
-            it.pattern = cloth_folds(0.05 * b, 0.008 * b);
+            it.pattern = cloth_folds(0.08 * b, 0.006 * b);
             it.trim = spec.trim.map(|t| (0.018 * b * tw, t));
         }
         if let Some(c) = spec.robe {
             let it = g.cone(Vec3::new(0.0, 0.0, 0.72 * b), Vec3::new(0.0, 0.015 * b, hem), skirt_r * 0.9, skirt_r + 0.06 * b, kb * 0.4, Some(c));
             it.shell = 0.018 * b;
             it.open = spec.robe_open;
-            it.pattern = cloth_folds(0.06 * b, 0.014 * b);
+            it.pattern = cloth_folds(0.09 * b, 0.009 * b);
             it.trim = spec.trim.map(|t| (0.02 * b * tw, t));
-            it.motif = spec.motif.map(|m| (m, 0.075 * b, 0.17 * b, spec.trim.unwrap_or(rgb(0.85, 0.64, 0.3))));
+            it.motif = spec.motif.map(|m| (m, 0.064 * b, 0.145 * b, spec.trim.unwrap_or(rgb(0.85, 0.64, 0.3))));
         }
         if let Some(c) = spec.belt {
-            g.ell(Vec3::new(0.0, 0.0, 0.665 * b), Vec3::new(0.1 * wb.sqrt() + 0.004, 0.08 * wb.sqrt(), 0.022) * b, Vec3::ZERO, kb * 0.15, Some(c));
-            g.push(
-                SdfShape::RoundBox { c: g.w(Vec3::new(0.0, -0.082 * b * wb.sqrt(), 0.665 * b)), half: Vec3::new(0.022, 0.008, 0.02) * b, round: 0.004 * b, rot: Vec3::new(0.0, 0.0, spec.facing) },
-                kb * 0.1,
-                Some(spec.trim.unwrap_or(rgb(0.8, 0.65, 0.3))),
-            );
+            // Worn over a robe, the belt must clear the robe's waist.
+            let (mut rx, mut ry) = ((0.1 * wb.sqrt() + 0.004) * b, 0.08 * wb.sqrt() * b);
+            if spec.robe.is_some() {
+                rx = rx.max(skirt_r * 0.93 + 0.012 * b);
+                ry = ry.max(skirt_r * 0.78 + 0.012 * b);
+            }
+            g.ell(Vec3::new(0.0, 0.0, 0.665 * b), Vec3::new(rx, ry, 0.026 * b), Vec3::ZERO, kb * 0.1, Some(c));
+            let gold = spec.trim.unwrap_or(rgb(0.8, 0.65, 0.3));
+            let bc = Vec3::new(0.0, -ry - 0.004 * b, 0.665 * b);
+            g.push(SdfShape::RoundBox { c: g.w(bc), half: Vec3::new(0.03, 0.008, 0.026) * b, round: 0.005 * b, rot: Vec3::new(0.0, 0.0, spec.facing) }, kb * 0.05, Some(gold));
+            g.push(SdfShape::RoundBox { c: g.w(bc - Vec3::new(0.0, 0.006 * b, 0.0)), half: Vec3::new(0.016, 0.006, 0.013) * b, round: 0.002 * b, rot: Vec3::new(0.0, 0.0, spec.facing) }, 0.002 * b, Some(c)).paint = true;
+            marks.push(("belt_l", g.w(Vec3::new(rx * 0.75, -ry * 0.6, 0.64 * b))));
+            marks.push(("belt_r", g.w(Vec3::new(-rx * 0.75, -ry * 0.6, 0.64 * b))));
         }
         if let Some(c) = spec.cloak {
             let chem = hem + 0.01 * b;
@@ -404,9 +419,9 @@ pub fn build_figure(spec: &FigureSpec) -> Result<FigureOut, String> {
             let it = g.cone(Vec3::new(0.0, 0.03 * b, 0.96 * b), Vec3::new(0.0, 0.07 * b, chem), rs + 0.005 * b, rs + 0.12 * b, kb * 1.5, Some(c));
             it.shell = 0.02 * b;
             it.open = spec.cloak_open;
-            it.pattern = cloth_folds(0.075 * b, 0.018 * b);
+            it.pattern = cloth_folds(0.11 * b, 0.012 * b);
             it.trim = spec.trim.map(|t| (0.022 * b * tw, t));
-            it.motif = spec.motif.map(|m| (m, 0.085 * b, 0.2 * b, spec.trim.unwrap_or(rgb(0.85, 0.64, 0.3))));
+            it.motif = spec.motif.map(|m| (m, 0.085 * b, 0.19 * b, spec.trim.unwrap_or(rgb(0.85, 0.64, 0.3))));
             // Cloth draped over the upper arms so they stay inside the cloak.
             for &(sh, elbow) in &joints {
                 let it = g.cap(sh + Vec3::new(0.0, 0.006 * b, 0.012 * b), elbow + (elbow - sh) * 0.12, 0.064 * arm_r * b, 0.058 * arm_r * b, kb * 1.4, Some(c));
@@ -417,7 +432,7 @@ pub fn build_figure(spec: &FigureSpec) -> Result<FigureOut, String> {
             let it = g.cone(Vec3::new(0.0, 0.02 * b, b + 0.03 * u), Vec3::new(0.0, 0.025 * b, 0.82 * b), neck_r + 0.035 * b, sw + 0.08 * b * wb.sqrt(), kb * 0.3, Some(c));
             it.shell = 0.02 * b;
             it.open = if spec.straps.is_some() { 34.0 } else { 0.0 };
-            it.pattern = cloth_folds(0.05 * b, 0.01 * b);
+            it.pattern = cloth_folds(0.08 * b, 0.007 * b);
             it.trim = spec.trim.map(|t| (0.02 * b * tw, t));
             // Pointed back panel hanging from the mantle.
             let edge = spec.trim.unwrap_or(shade(c, 0.7));
@@ -428,22 +443,55 @@ pub fn build_figure(spec: &FigureSpec) -> Result<FigureOut, String> {
             let it = g.push(SdfShape::Tri { a: g.w(inset(l)), b: g.w(inset(r)), c: g.w(inset(tip)), t: 0.06 * b, billow: -0.012 * b }, 0.002 * b, Some(c));
             it.paint = true;
         }
-        // The hood lies over the cloak and mantle.
+        // The hood lies over the cloak and mantle: a soft cowl around the neck and a pointed drape down the back.
         if let (true, Some(c)) = (spec.hood, spec.cloak.or(spec.mantle)) {
             let hs = spec.hood_size.clamp(0.6, 2.5);
-            let hc = Vec3::new(0.0, (0.1 + 0.02 * (hs - 1.0)) * b, 0.975 * b);
-            let it = g.ell(hc, Vec3::new(0.11 * hs.sqrt(), 0.06 * hs, 0.065 * hs) * b, Vec3::new(-25.0, 0.0, 0.0), kb * 0.8, Some(c));
-            it.pattern = cloth_folds(0.03 * b, 0.007 * b);
+            let back_r = if spec.cloak.is_some() { sw + 0.095 * b * wb.sqrt() } else { sw + 0.08 * b * wb.sqrt() };
+            let it = g.torus(Vec3::new(0.0, 0.02 * b, 0.965 * b), neck_r + 0.05 * b, 0.026 * hs.sqrt() * b, Vec3::new(-10.0, 0.0, 0.0), kb * 0.6, Some(c));
+            it.pattern = cloth_folds(0.03 * b, 0.006 * b);
+            it.dir = Some(Vec3::Z);
+            // Follow the cloak's back surface (its cone runs from 0.96b to the hem, drifting back as it falls).
+            let chem = hem + 0.01 * b;
+            let back_at = |z: f64| -> f64 {
+                if spec.cloak.is_some() {
+                    let f = ((0.96 * b - z) / (0.96 * b - chem)).clamp(0.0, 1.0);
+                    0.03 * b + 0.04 * b * f + back_r + 0.005 * b + 0.115 * b * f
+                } else {
+                    0.02 * b + back_r * (1.0 - ((z - 0.79 * b) / (0.21 * b)).clamp(0.0, 1.0) * 0.6)
+                }
+            };
+            let top = Vec3::new(0.0, neck_r + 0.06 * b, 0.99 * b);
+            let mid_z = 0.88 * b;
+            let tip_z = (0.98 - 0.2 * hs) * b;
+            let mid = Vec3::new(0.0, back_at(mid_z) + 0.035 * b, mid_z);
+            let tip = Vec3::new(0.0, back_at(tip_z) + 0.02 * b, tip_z);
+            let base_w = 0.2 * hs.sqrt() * b;
+            let it = g.cap(top, mid, base_w * 0.5, base_w * 0.42, kb * 0.8, Some(c));
+            it.pattern = cloth_folds(0.045 * b, 0.008 * b);
             it.dir = Some(-Vec3::Z);
-            let tip = Vec3::new(0.0, (0.135 + 0.03 * (hs - 1.0)) * b, (0.84 - 0.1 * (hs - 1.0)) * b);
-            let it = g.cap(hc + Vec3::new(0.0, 0.01 * b, -0.02 * b), tip, 0.07 * hs * b, 0.025 * b, kb, Some(c));
-            it.pattern = cloth_folds(0.035 * b, 0.008 * b);
-            if hs > 1.2 && spec.mantle.is_none() {
-                // Big cowls fold around the neck in a soft collar.
-                let it = g.torus(Vec3::new(0.0, 0.035 * b, 0.95 * b), neck_r + 0.045 * b, 0.022 * hs * b, Vec3::new(-12.0, 0.0, 0.0), kb * 0.6, Some(c));
-                it.pattern = cloth_folds(0.025 * b, 0.007 * b);
-                it.dir = Some(Vec3::Z);
+            let it = g.cone(mid, tip, base_w * 0.42, 0.012 * b, kb * 0.8, Some(c));
+            it.pattern = cloth_folds(0.045 * b, 0.008 * b);
+            it.dir = Some(-Vec3::Z);
+            // Nested folds curve around the shoulders and meet at the hood point.
+            if spec.cloak.is_some() {
+                for row in 0..3 {
+                    let f = row as f64 * 0.5;
+                    let z = mid_z + (tip_z - mid_z) * (0.14 + 0.74 * f);
+                    let radius = (0.035 - 0.009 * f) * b;
+                    let center = Vec3::new(0.0, back_at(z) + base_w * (0.35 - 0.24 * f), z);
+                    for s in [-1.0, 1.0] {
+                        let high = z + (0.97 * b - z) * 0.72;
+                        let side = Vec3::new(s * base_w * 0.65, back_at(high) - 0.04 * b, high);
+                        let join = (center + side) * 0.5 + Vec3::new(0.0, 0.015 * b, -0.012 * b);
+                        g.cap(center, join, radius, radius, kb * 0.45, Some(c));
+                        g.cap(join, side, radius, radius * 0.72, kb * 0.45, Some(c));
+                    }
+                }
             }
+            // Shadowed opening of the hood under its top fold.
+            let it = g.ell(top + Vec3::new(0.0, 0.035 * b, -0.02 * b), Vec3::new(base_w * 0.32, 0.02 * b, base_w * 0.22), Vec3::ZERO, 0.01 * b, Some(shade(c, 0.45)));
+            it.paint = true;
+            marks.push(("hood_tip", g.w(tip)));
         }
         if let Some(sc) = spec.straps {
             let gold = spec.trim.unwrap_or(rgb(0.85, 0.64, 0.3));
@@ -541,10 +589,18 @@ pub fn build_figure(spec: &FigureSpec) -> Result<FigureOut, String> {
         for s in [1.0, -1.0] {
             g.ball(hp(Vec3::new(s * 0.19, -0.13, 0.24)), 0.11 * u, hk, Some(bc));
         }
-        let it = g.cap(hp(Vec3::new(0.0, -0.17, 0.2)), hp(Vec3::new(0.0, -0.27 - 0.05 * len, 0.2 - len)), 0.2 * u, 0.07 * u, hk * 1.5, Some(bc));
-        it.pattern = Pattern::Folds { size: 0.06 * u, depth: 0.02 * u };
+        let bw = spec.beard_w.clamp(0.6, 2.5);
+        let it = g.cap(hp(Vec3::new(0.0, -0.17, 0.2)), hp(Vec3::new(0.0, -0.36 - 0.07 * len, 0.2 - len)), 0.2 * u * bw.sqrt(), 0.068 * u * bw.sqrt(), hk * 1.5, Some(bc));
+        it.pattern = Pattern::Folds { size: 0.095 * u, depth: 0.018 * u };
+        if bw > 1.05 {
+            // Full beards flare into side lobes from the cheeks.
+            for s in [1.0, -1.0] {
+                let it = g.cap(hp(Vec3::new(s * 0.2, -0.12, 0.26)), hp(Vec3::new(s * 0.1 * bw, -0.24, 0.2 - 0.64 * len)), 0.14 * u * bw.sqrt(), 0.05 * u, hk * 1.2, Some(bc));
+                it.pattern = Pattern::Folds { size: 0.095 * u, depth: 0.018 * u };
+            }
+        }
         for s in [1.0, -1.0] {
-            g.cap(hp(Vec3::new(s * 0.02, -0.43, 0.275)), hp(Vec3::new(s * 0.16, -0.36, 0.18)), 0.034 * u, 0.02 * u, hk * 0.4, Some(bc));
+            g.cap(hp(Vec3::new(s * 0.02, -0.45, 0.275)), hp(Vec3::new(s * 0.16 * bw.sqrt(), -0.4, 0.16)), 0.045 * u * bw.sqrt(), 0.026 * u, hk * 0.4, Some(bc));
         }
     }
     marks.push(("head_top", g.w(hp(Vec3::new(0.0, 0.06, 1.0)))));

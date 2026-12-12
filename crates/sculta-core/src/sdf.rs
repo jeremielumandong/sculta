@@ -15,6 +15,8 @@ pub enum SdfShape {
     Cone { a: Vec3, b: Vec3, ra: f64, rb: f64 },
     Ellipsoid { c: Vec3, r: Vec3, rot: Vec3 },
     RoundBox { c: Vec3, half: Vec3, round: f64, rot: Vec3 },
+    /// Round-headed opening or frame centered on its bounds, extruded along local Y.
+    Arch { c: Vec3, half: Vec3, frame: f64, rot: Vec3 },
     /// Ring in the local XY plane.
     Torus { c: Vec3, major: f64, minor: f64, rot: Vec3 },
     /// Thin slab over a triangle (wing membranes, fins, leaves); `billow` bulges its middle along the normal.
@@ -33,7 +35,7 @@ pub enum MotifKind {
     Star,
     /// Pointed gold arches rising from the trim.
     Spikes,
-    /// Arches with a star floating above each (embroidered robe hems).
+    /// Outlined lozenges linked by a curved line along the hem.
     Crest,
 }
 
@@ -55,7 +57,7 @@ fn leaf_half(t: f64, w: f64) -> f64 {
     if t <= 0.0 || t >= 1.0 {
         return 0.0;
     }
-    w * 0.5 * 2.4 * t.powf(0.5) * (1.0 - t).powf(0.8)
+    w * 0.5 * 2.4 * t.sqrt() * (1.0 - t).powf(0.8)
 }
 
 /// Procedural surface relief, evaluated in the shape's local frame.
@@ -80,6 +82,8 @@ pub enum Pattern {
     Stones { size: f64, depth: f64 },
     /// Wooden boards running along the shape direction with grooves and grain (doors, floors, barrels).
     Planks { size: f64, depth: f64 },
+    /// Overlapping roof tiles in staggered rows climbing along `dir`; round shapes wrap the rows around the axis.
+    Shingles { size: f64, depth: f64 },
 }
 
 impl Pattern {
@@ -94,6 +98,7 @@ impl Pattern {
             | Pattern::Leaves { depth, .. }
             | Pattern::Stones { depth, .. }
             | Pattern::Planks { depth, .. }
+            | Pattern::Shingles { depth, .. }
             | Pattern::Folds { depth, .. } => {
                 depth.abs()
             }
@@ -169,6 +174,7 @@ struct Prepared {
     radial: bool,
     /// Caps/cones: start, unit axis, length, radii, and the front/side directions for `open`.
     axis: Option<Axis>,
+    leaf: Option<(Vec3, Vec3, Vec3, f64)>,
     inv_rot: Option<[[f64; 3]; 3]>,
     origin: Vec3,
     lo: Vec3,
@@ -201,7 +207,7 @@ fn shape_bounds(s: &SdfShape) -> (Vec3, Vec3) {
             let m = r.x.max(r.y).max(r.z);
             (c - Vec3::splat(m), c + Vec3::splat(m))
         }
-        SdfShape::RoundBox { c, half, .. } => {
+        SdfShape::Arch { c, half, .. } | SdfShape::RoundBox { c, half, .. } => {
             let m = half.len();
             (c - Vec3::splat(m), c + Vec3::splat(m))
         }
@@ -394,9 +400,10 @@ fn frame(d: Vec3) -> (Vec3, Vec3) {
 }
 
 /// Relief offset (positive raises the surface) and groove amount 0..1 for coloring.
-fn pattern_eval(pat: Pattern, q: Vec3, dir: Vec3, radial: bool, span: f64, seam_front: bool) -> (f64, f64) {
+fn pattern_eval(pat: Pattern, q: Vec3, dir: Vec3, radial: bool, axis: Option<Axis>, seam_front: bool) -> (f64, f64) {
     match pat {
         Pattern::Folds { size, depth } => {
+            let span = axis.map_or(0.0, |a| a.len);
             let s = size.max(1e-6);
             let u = q.dot(dir);
             let (e1, e2) = frame_up(dir);
@@ -468,13 +475,16 @@ fn pattern_eval(pat: Pattern, q: Vec3, dir: Vec3, radial: bool, span: f64, seam_
                         let ax = Vec3::new(hash01(ix, iy, iz, 4) - 0.5, hash01(ix, iy, iz, 5) - 0.5, -0.6 - 0.4 * hash01(ix, iy, iz, 6)).normalized();
                         let v = sq - site;
                         let along = v.dot(ax);
-                        let across = (v - ax * along).len();
+                        let lateral = v - ax * along;
                         let t = along / 0.7;
                         if t.abs() >= 1.0 {
                             continue;
                         }
-                        let lim = 0.38 * (1.0 - t * t).powf(0.75);
-                        if across < lim {
+                        let u = 1.0 - t * t;
+                        let lim2 = 0.38 * 0.38 * u * u.sqrt();
+                        if lateral.dot(lateral) < lim2 {
+                            let across = lateral.len();
+                            let lim = lim2.sqrt();
                             let hgt = (1.0 - across / lim) * (0.6 + 0.4 * hash01(ix, iy, iz, 7)) - 0.15 * (t + 1.0);
                             best = best.max(hgt);
                         }
@@ -492,6 +502,39 @@ fn pattern_eval(pat: Pattern, q: Vec3, dir: Vec3, radial: bool, span: f64, seam_
             let block = block * block * (3.0 - 2.0 * block);
             let chip = fbm(q / (s * 0.45)) * 0.25;
             (depth * (block * (0.85 + chip) - 1.0), 1.0 - block)
+        }
+        Pattern::Shingles { size, depth } => {
+            let s = size.max(1e-6);
+            let u = q.dot(dir);
+            let (e1, e2) = frame_up(dir);
+            let (x, y) = (q.dot(e1), q.dot(e2));
+            let w = s * 1.3;
+            let wrap = axis.filter(|ax| ax.u.dot(dir).abs() > 0.99);
+            let rowf = u / s;
+            let row = rowf.floor();
+            // Each row's tiles have rounded bottoms (corners sit higher) and lie over the row below.
+            let in_row = |r: f64| -> Option<(f64, f64, f64)> {
+                let off = if (r as i64).rem_euclid(2) == 1 { 0.5 } else { 0.0 };
+                // A fixed integer tile count per course closes the seam and keeps the joints straight.
+                let a = if let Some(ax) = wrap {
+                    let t = ((r + 0.5) * s * ax.u.dot(dir) / ax.len).clamp(0.0, 1.0);
+                    let radius = ax.ra + t * (ax.rb - ax.ra);
+                    let turns = x.atan2(y).rem_euclid(std::f64::consts::TAU) / std::f64::consts::TAU;
+                    turns * (std::f64::consts::TAU * radius / w).round().max(3.0)
+                } else {
+                    x / w
+                } + off;
+                let fa = a - a.floor();
+                let f = rowf - r - 0.14 * (2.0 * fa - 1.0).powi(2);
+                if f >= 0.0 { Some((f, fa, a.floor())) } else { None }
+            };
+            let (f, fa, tile) = in_row(row).or_else(|| in_row(row - 1.0)).unwrap_or((0.5, 0.5, 0.0));
+            let gap = 1.0 - (fa.min(1.0 - fa) / 0.085).clamp(0.0, 1.0);
+            let jitter = (hash01(tile as i64, row as i64, 0, 41) - 0.5) * 0.25;
+            let lip = (1.0 - f / 0.12).clamp(0.0, 1.0);
+            let relief = depth * (0.46 - 0.8 * f.min(1.2) + 0.12 * lip + jitter * 0.4 - 0.63 * gap);
+            let shadow = ((f - 0.85) / 0.35).clamp(0.0, 1.0);
+            (relief, (shadow * 0.9 + gap * 0.7).min(1.0))
         }
         Pattern::Planks { size, depth } => {
             let s = size.max(1e-6);
@@ -604,6 +647,17 @@ impl Prepared {
                     k0 * (k0 - 1.0) / k1
                 }
             }
+            SdfShape::Arch { half, frame, .. } => {
+                let q = self.local(p);
+                let head = (q.z - half.z + half.x).max(0.0);
+                let rim = (q.x * q.x + head * head).sqrt() - half.x;
+                let mut face = rim.max(-half.z - q.z);
+                if frame > 0.0 {
+                    face = face.max(-rim - frame);
+                }
+                let depth = q.y.abs() - half.y;
+                (face.max(0.0).powi(2) + depth.max(0.0).powi(2)).sqrt() + face.max(depth).min(0.0)
+            }
             SdfShape::RoundBox { half, round, .. } => {
                 let q = self.local(p);
                 let rd = round.min(half.x).min(half.y).min(half.z).max(0.0);
@@ -617,8 +671,8 @@ impl Prepared {
                 (t * t + q.z * q.z).sqrt() - minor
             }
             SdfShape::Tri { a, b, c, t, billow } => tri_dist(p, a, b, c, billow) - t * 0.5,
-            SdfShape::Leaf { a, b, w, t, bend, cup, up } => {
-                let (u, side, nrm, len) = leaf_frame(a, b, up);
+            SdfShape::Leaf { a, w, t, bend, cup, .. } => {
+                let (u, side, nrm, len) = self.leaf.unwrap();
                 let r = p - a;
                 let (x, y) = (r.dot(u), r.dot(side));
                 let tt = (x / len).clamp(0.0, 1.0);
@@ -658,8 +712,7 @@ impl Prepared {
     }
 
     fn relief(&self, p: Vec3) -> (f64, f64) {
-        let span = self.axis.map_or(0.0, |a| a.len);
-        pattern_eval(self.item.pattern, self.local(p), self.pdir, self.radial, span, self.item.open > 0.0)
+        pattern_eval(self.item.pattern, self.local(p), self.pdir, self.radial, self.axis, self.item.open > 0.0)
     }
 
     /// Gradient parameter 0..1 for two-color paint.
@@ -669,6 +722,14 @@ impl Prepared {
                 let ab = b - a;
                 ((p - a).dot(ab) / ab.dot(ab).max(1e-18)).clamp(0.0, 1.0)
             }
+            // With a direction, round shapes shade bottom-to-top along it (lit canopy tops, pale bellies).
+            SdfShape::Ball { c, r } if self.item.dir.is_some() => (0.5 + 0.5 * (p - c).dot(self.pdir) / r.max(1e-9)).clamp(0.0, 1.0),
+            SdfShape::Ellipsoid { r, .. } if self.item.dir.is_some() => {
+                let d = self.pdir;
+                let ext = (d.x * r.x).hypot(d.y * r.y).hypot(d.z * r.z).max(1e-9);
+                (0.5 + 0.5 * self.local(p).dot(d) / ext).clamp(0.0, 1.0)
+            }
+            SdfShape::Gem { h, .. } => (0.4 + self.local(p).z / h).clamp(0.0, 1.0),
             SdfShape::Ball { c, r } => ((p - c).len() / r.max(1e-9)).clamp(0.0, 1.0),
             SdfShape::Ellipsoid { r, .. } => {
                 let q = self.local(p);
@@ -719,6 +780,15 @@ fn validate(s: &SdfShape) -> Result<(), String> {
             pos(r.y, "ellipsoid ry")?;
             pos(r.z, "ellipsoid rz")
         }
+        SdfShape::Arch { half, frame, .. } => {
+            pos(half.x, "arch width")?;
+            pos(half.y, "arch depth")?;
+            pos(half.z, "arch height")?;
+            if half.z * 2.0 < half.x || !(0.0..half.x).contains(&frame) {
+                return Err("sculpt: arch height must be at least half its width and frame in [0, width/2)".into());
+            }
+            Ok(())
+        }
         SdfShape::RoundBox { half, .. } => {
             pos(half.x, "box sx")?;
             pos(half.y, "box sy")?;
@@ -746,6 +816,7 @@ fn prepare(items: &[SdfItem]) -> Result<Vec<Prepared>, String> {
         validate(&it.shape)?;
         let (rot, origin) = match it.shape {
             SdfShape::Ellipsoid { c, rot, .. }
+            | SdfShape::Arch { c, rot, .. }
             | SdfShape::RoundBox { c, rot, .. }
             | SdfShape::Torus { c, rot, .. }
             | SdfShape::Gem { c, rot, .. } => (rot, c),
@@ -782,7 +853,11 @@ fn prepare(items: &[SdfItem]) -> Result<Vec<Prepared>, String> {
             }
             _ => None,
         };
-        out.push(Prepared { item: it.clone(), pdir, radial, axis, inv_rot, origin, lo: a - pad, hi: b + pad });
+        let leaf = match it.shape {
+            SdfShape::Leaf { a, b, up, .. } => Some(leaf_frame(a, b, up)),
+            _ => None,
+        };
+        out.push(Prepared { item: it.clone(), pdir, radial, axis, leaf, inv_rot, origin, lo: a - pad, hi: b + pad });
     }
     Ok(out)
 }
@@ -965,12 +1040,26 @@ fn build_grid(prep: &[Prepared], h: f64, lo: Vec3, hi: Vec3) -> Option<Grid> {
             }
             grid.slot[bi] = grid.blocks.len() as u32;
             let list = list_of(bi);
+            // The shading list has a wide halo. Cull it once per scanline before evaluating the field.
+            let mut row = Vec::with_capacity(list.len());
+            let first = grid.pos([b[0] * B, b[1] * B, b[2] * B]);
+            let last = grid.pos([b[0] * B + B - 1, b[1] * B, b[2] * B]);
             let mut s = vec![0f32; B3];
             for lz in 0..B {
                 for ly in 0..B {
+                    let start = grid.pos([b[0] * B, b[1] * B + ly, b[2] * B + lz]);
+                    row.clear();
+                    for &ii in &list {
+                        let pr = &prep[ii as usize];
+                        if !pr.item.paint && first.x <= pr.hi.x && last.x >= pr.lo.x
+                            && start.y >= pr.lo.y && start.y <= pr.hi.y
+                            && start.z >= pr.lo.z && start.z <= pr.hi.z {
+                            row.push(ii);
+                        }
+                    }
                     for lx in 0..B {
                         let p = grid.pos([b[0] * B + lx, b[1] * B + ly, b[2] * B + lz]);
-                        let mut v = field_at(prep, &list, p, far as f64) as f32;
+                        let mut v = field_at(prep, &row, p, far as f64) as f32;
                         if v == 0.0 {
                             v = 1e-7;
                         }
@@ -1057,6 +1146,8 @@ pub fn sculpt_mesh(
                 }
                 if let (SdfShape::Tri { t, .. }, SdfShape::Tri { t: t0, .. }) = (&mut pr.item.shape, &it.shape) {
                     *t = t0.max(2.2 * h * jitter);
+                }
+                if matches!(it.shape, SdfShape::Tri { .. } | SdfShape::Leaf { .. }) {
                     let (a, b) = shape_bounds(&pr.item.shape);
                     let pad = Vec3::splat(pr.item.k.max(0.0) * 1.5 + pr.item.pattern.depth() * 1.5);
                     pr.lo = a - pad;
@@ -1273,8 +1364,11 @@ fn item_color(pr: &Prepared, p: Vec3, h: f64) -> Option<[f32; 4]> {
         let base0 = ax.len - r.dot(ax.u) - pr.item.trim.map_or(0.0, |t| t.0);
         if base0 > -size * 0.2 - h && base0 < size * 2.6 + h {
             let (x, y) = (r.dot(ax.side), r.dot(ax.front));
-            let along0 = x.atan2(y) * (x * x + y * y).sqrt();
-            let sp = spacing.max(size);
+            // Lock repeats to the hem circumference so folds cannot split the back ornament.
+            let circumference = std::f64::consts::TAU * ax.rb;
+            let repeats = (circumference / spacing.max(size)).round().max(1.0);
+            let sp = (circumference / repeats).max(1e-9);
+            let along0 = x.atan2(y) * ax.rb + if repeats % 2.0 == 0.0 { sp * 0.5 } else { 0.0 };
             let inside = |along: f64, base: f64| -> bool {
                 let lx = ((along / sp).rem_euclid(1.0) - 0.5) * sp / size;
                 let star = |cy: f64, s: f64| {
@@ -1289,7 +1383,13 @@ fn item_color(pr: &Prepared, p: Vec3, h: f64) -> Option<[f32; 4]> {
                 match kind {
                     MotifKind::Star => star(1.0, 0.55),
                     MotifKind::Spikes => arch(1.4),
-                    MotifKind::Crest => arch(1.0) || star(1.75, 0.5),
+                    MotifKind::Crest => {
+                        let x = lx.abs();
+                        let y = base / size;
+                        let diamond = x * 3.6 + (y - 0.47).abs() * 1.78;
+                        let vine = 0.09 + 0.38 * (1.0 - x * 2.0).max(0.0).powi(2);
+                        (diamond - 0.81).abs() < 0.19 || (y - vine).abs() < 0.066 || star(0.48, 0.13)
+                    }
                 }
             };
             // Coverage over a few sub-cell offsets antialiases the painted edge.
@@ -1347,8 +1447,14 @@ fn paint_vertices(out: &mut PolyMesh, grid: &Grid, prep: &[Prepared], shade: Scu
                 }
                 continue;
             }
-            let d = pr.dist(p);
-            let g = if it.pattern != Pattern::None { pr.relief(p).1 } else { 0.0 };
+            let raw = pr.raw_dist(p);
+            let depth = it.pattern.depth();
+            let (offset, g) = if depth > 0.0 && raw.abs() <= depth * 3.0 + it.shell {
+                pr.relief(p)
+            } else {
+                (0.0, 0.0)
+            };
+            let d = pr.shaped(p, raw - offset);
             if it.subtract {
                 let w = (0.5 + 0.5 * (-d - f) / k).clamp(0.0, 1.0);
                 if let Some(c) = item_color(pr, p, h) {
@@ -1449,6 +1555,24 @@ mod tests {
     fn check(m: &PolyMesh) {
         let inv = MeshInvariants::compute(m);
         assert!(inv.watertight && inv.non_manifold_edges == 0 && inv.non_manifold_verts == 0, "{inv:?}");
+    }
+
+    #[test]
+    fn directed_gradient_uses_rotated_extent() {
+        let shape = SdfShape::Ellipsoid { c: Vec3::ZERO, r: Vec3::new(3.0, 1.0, 1.0), rot: Vec3::new(0.0, 90.0, 0.0) };
+        let prep = prepare(&[SdfItem { dir: Some(Vec3::Z), ..item(shape, 0.0) }]).unwrap();
+        assert!((prep[0].grad_t(Vec3::Z * 1.5) - 0.75).abs() < 1e-9);
+        assert!((prep[0].grad_t(-Vec3::Z * 1.5) - 0.25).abs() < 1e-9);
+    }
+
+    #[test]
+    fn arch_frame_has_open_center_and_round_crown() {
+        let shape = SdfShape::Arch { c: Vec3::ZERO, half: Vec3::new(2.0, 0.5, 3.0), frame: 0.4, rot: Vec3::ZERO };
+        let prep = prepare(&[item(shape, 0.0)]).unwrap();
+        assert!(prep[0].dist(Vec3::ZERO) > 0.0);
+        assert!(prep[0].dist(Vec3::X * 1.8) < 0.0);
+        assert!(prep[0].dist(Vec3::Z * 2.8) < 0.0);
+        assert!(prep[0].dist(Vec3::new(1.8, 0.0, 2.8)) > 0.0);
     }
 
     #[test]
