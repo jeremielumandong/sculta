@@ -30,3 +30,10 @@ separate program. All changes are released under the same license.
   head to a separate finer-cell `("head", ...)` part placed at the new `chin` landmark); boots get straps and
   buckles, the cloak drapes over the upper arms and the hood falls in folds, and the mantle gets a pointed
   back panel.
+- `sculpt` v6 (fantasy asset sheet): `("beast", ...)` quadruped builder (deer/horse/dog with jointed legs,
+  antlers with tines, ruff, mane, belly paint; `crates/sculta-core/src/beast.rs`); `("plant", ...)` builder
+  (lavender, broadleaf, fern, hydrangea, grass; `plant.rs`); `leaf`, `gem` and recursive `branch` kinds with
+  `"foliage"` canopy clumps; `leaves`, `stones` and `planks` patterns; `"motif"` hem ornaments; figure
+  `"straps"`, `"motif"`, sized `"hood"`; nested shape lists flatten (comprehensions). Painted trim/motif
+  edges are antialiased; the preview interpolates vertex colors per corner under warm/cool/rim studio
+  lights. Per-part face budget 600k and narrow-band block cap 150k.

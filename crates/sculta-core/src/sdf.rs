@@ -19,6 +19,43 @@ pub enum SdfShape {
     Torus { c: Vec3, major: f64, minor: f64, rot: Vec3 },
     /// Thin slab over a triangle (wing membranes, fins, leaves); `billow` bulges its middle along the normal.
     Tri { a: Vec3, b: Vec3, c: Vec3, t: f64, billow: f64 },
+    /// Leaf blade from base `a` to tip `b`: pointed oval of max width `w`, thickness `t`, the tip
+    /// drooping by `bend` (fraction of length) and the sides cupping up by `cup` (fraction of width); `up` is the face normal hint.
+    Leaf { a: Vec3, b: Vec3, w: f64, t: f64, bend: f64, cup: f64, up: Vec3 },
+    /// Faceted crystal: bipyramid of `facets` sides, girdle radius `r`, total height `h` along local Z (top 60%).
+    Gem { c: Vec3, r: f64, h: f64, facets: u32, rot: Vec3 },
+}
+
+/// Hem ornaments painted just above a cap/cone trim band.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MotifKind {
+    /// Four-point stars.
+    Star,
+    /// Pointed gold arches rising from the trim.
+    Spikes,
+    /// Arches with a star floating above each (embroidered robe hems).
+    Crest,
+}
+
+/// Leaf frame: base, unit axis, side, face normal and length.
+fn leaf_frame(a: Vec3, b: Vec3, up: Vec3) -> (Vec3, Vec3, Vec3, f64) {
+    let ax = b - a;
+    let len = ax.len().max(1e-9);
+    let u = ax / len;
+    let mut side = u.cross(up);
+    if side.len() < 1e-6 {
+        side = u.cross(Vec3::X);
+    }
+    let side = side.normalized();
+    (u, side, side.cross(u), len)
+}
+
+/// Half-width of a leaf at parameter t in 0..1 (pointed at both ends, widest near 40%).
+fn leaf_half(t: f64, w: f64) -> f64 {
+    if t <= 0.0 || t >= 1.0 {
+        return 0.0;
+    }
+    w * 0.5 * 2.4 * t.powf(0.5) * (1.0 - t).powf(0.8)
 }
 
 /// Procedural surface relief, evaluated in the shape's local frame.
@@ -37,6 +74,12 @@ pub enum Pattern {
     Veins { size: f64, depth: f64 },
     /// Cloth drapery: ridges running along the shape direction that deepen toward its far end (robes, cloaks, hair strands).
     Folds { size: f64, depth: f64 },
+    /// Overlapping pointed leaves scattered over the surface (foliage clumps, hedges, bushes).
+    Leaves { size: f64, depth: f64 },
+    /// Irregular rounded masonry blocks laid in rough courses (stone walls, towers, wells).
+    Stones { size: f64, depth: f64 },
+    /// Wooden boards running along the shape direction with grooves and grain (doors, floors, barrels).
+    Planks { size: f64, depth: f64 },
 }
 
 impl Pattern {
@@ -48,6 +91,9 @@ impl Pattern {
             | Pattern::Noise { depth, .. }
             | Pattern::Plates { depth, .. }
             | Pattern::Veins { depth, .. }
+            | Pattern::Leaves { depth, .. }
+            | Pattern::Stones { depth, .. }
+            | Pattern::Planks { depth, .. }
             | Pattern::Folds { depth, .. } => {
                 depth.abs()
             }
@@ -78,6 +124,8 @@ pub struct SdfItem {
     pub trim: Option<(f64, [f32; 4])>,
     /// Trim is an embroidered band: edge lines plus a row of glyphs instead of a solid color.
     pub trim_runes: bool,
+    /// Caps/cones: ornaments (kind, size, spacing, color) painted above the hem trim.
+    pub motif: Option<(MotifKind, f64, f64, [f32; 4])>,
 }
 
 impl SdfItem {
@@ -95,6 +143,7 @@ impl SdfItem {
             open: 0.0,
             trim: None,
             trim_runes: false,
+            motif: None,
         }
     }
 }
@@ -163,6 +212,15 @@ fn shape_bounds(s: &SdfShape) -> (Vec3, Vec3) {
         SdfShape::Tri { a, b, c, t, billow } => {
             let m = Vec3::splat(t * 0.5 + billow.abs());
             (a.min(b).min(c) - m, a.max(b).max(c) + m)
+        }
+        SdfShape::Leaf { a, b, w, t, bend, cup, .. } => {
+            let len = (b - a).len();
+            let m = Vec3::splat(w * 0.6 + t + bend.abs() * len + cup.abs() * w);
+            (a.min(b) - m, a.max(b) + m)
+        }
+        SdfShape::Gem { c, r, h, .. } => {
+            let m = Vec3::splat(r.max(h * 0.6) * 1.15);
+            (c - m, c + m)
         }
     }
 }
@@ -395,6 +453,58 @@ fn pattern_eval(pat: Pattern, q: Vec3, dir: Vec3, radial: bool, span: f64, seam_
             (depth * vein, vein)
         }
         Pattern::None => (0.0, 0.0),
+        Pattern::Leaves { size, depth } => {
+            let sq = q / size.max(1e-6);
+            // Only the 2x2x2 cells nearest the sample can hold a leaf that reaches it.
+            let lo = |v: f64| (v - 0.5).floor() as i64;
+            let (cx, cy, cz) = (lo(sq.x), lo(sq.y), lo(sq.z));
+            let mut best = -1.0f64;
+            for dz in 0..=1 {
+                for dy in 0..=1 {
+                    for dx in 0..=1 {
+                        let (ix, iy, iz) = (cx + dx, cy + dy, cz + dz);
+                        let site = Vec3::new(ix as f64 + hash01(ix, iy, iz, 1), iy as f64 + hash01(ix, iy, iz, 2), iz as f64 + hash01(ix, iy, iz, 3));
+                        // Leaves hang mostly downward-outward with a random twist.
+                        let ax = Vec3::new(hash01(ix, iy, iz, 4) - 0.5, hash01(ix, iy, iz, 5) - 0.5, -0.6 - 0.4 * hash01(ix, iy, iz, 6)).normalized();
+                        let v = sq - site;
+                        let along = v.dot(ax);
+                        let across = (v - ax * along).len();
+                        let t = along / 0.7;
+                        if t.abs() >= 1.0 {
+                            continue;
+                        }
+                        let lim = 0.38 * (1.0 - t * t).powf(0.75);
+                        if across < lim {
+                            let hgt = (1.0 - across / lim) * (0.6 + 0.4 * hash01(ix, iy, iz, 7)) - 0.15 * (t + 1.0);
+                            best = best.max(hgt);
+                        }
+                    }
+                }
+            }
+            let hgt = best.clamp(-1.0, 1.0);
+            (depth * (hgt - 0.6), ((0.35 - hgt) * 1.4).clamp(0.0, 1.0))
+        }
+        Pattern::Stones { size, depth } => {
+            // Stretch horizontally so cells form wide blocks in courses.
+            let s = size.max(1e-6);
+            let (edge, _) = voronoi_edge(Vec3::new(q.x / (s * 1.5), q.y / (s * 1.5), q.z / s));
+            let block = (edge / 0.13).clamp(0.0, 1.0);
+            let block = block * block * (3.0 - 2.0 * block);
+            let chip = fbm(q / (s * 0.45)) * 0.25;
+            (depth * (block * (0.85 + chip) - 1.0), 1.0 - block)
+        }
+        Pattern::Planks { size, depth } => {
+            let s = size.max(1e-6);
+            let (e1, _) = frame_up(dir);
+            let across = q.dot(e1) / s;
+            let u = q.dot(dir);
+            let f = across.rem_euclid(1.0);
+            let board = across.floor();
+            let groove = 1.0 - ((f.min(1.0 - f)) / 0.07).clamp(0.0, 1.0);
+            let grain = value_noise(Vec3::new(across * 6.0, u / (s * 4.0), board * 3.1)) * 0.25;
+            let warp = hash01(board as i64, 0, 0, 21) * 0.2;
+            (depth * (grain + warp - groove * 1.4), (groove * 0.9 + grain.abs() * 0.6).min(1.0))
+        }
         Pattern::Scales { size, depth } => {
             let (edge, f1) = voronoi_edge(q / size.max(1e-6));
             let plate = (edge / 0.22).clamp(0.0, 1.0);
@@ -507,6 +617,33 @@ impl Prepared {
                 (t * t + q.z * q.z).sqrt() - minor
             }
             SdfShape::Tri { a, b, c, t, billow } => tri_dist(p, a, b, c, billow) - t * 0.5,
+            SdfShape::Leaf { a, b, w, t, bend, cup, up } => {
+                let (u, side, nrm, len) = leaf_frame(a, b, up);
+                let r = p - a;
+                let (x, y) = (r.dot(u), r.dot(side));
+                let tt = (x / len).clamp(0.0, 1.0);
+                let mid = -bend * len * tt * tt + cup * w * (y / (w * 0.5)).powi(2) * 0.5;
+                let z = r.dot(nrm) - mid;
+                let half = leaf_half(tt, w);
+                let thick = t * 0.5 * (1.0 - 0.3 * tt) + t * 0.2 * (1.0 - (y.abs() / (w * 0.08)).min(1.0));
+                let dl = y.abs() - half;
+                let dx = (-x).max(x - len);
+                let dz = z.abs() - thick;
+                let o = Vec3::new(dl.max(0.0), dx.max(0.0), dz.max(0.0)).len();
+                // Bent, tapering frame is not an exact distance; scale keeps it conservative.
+                (o + dl.max(dx).max(dz).min(0.0)) * 0.7
+            }
+            SdfShape::Gem { r, h, facets, .. } => {
+                let q = self.local(p);
+                let n = facets.max(3) as f64;
+                let sector = std::f64::consts::TAU / n;
+                let phi = q.y.atan2(q.x);
+                let th = ((phi / sector).floor() + 0.5) * sector;
+                let rho = q.x * th.cos() + q.y * th.sin();
+                let (ht, hb) = (h * 0.6, h * 0.4);
+                let hz = if q.z >= 0.0 { ht } else { hb };
+                (rho * hz + q.z.abs() * r - r * hz) / (hz * hz + r * r).sqrt()
+            }
         }
     }
 
@@ -536,6 +673,10 @@ impl Prepared {
             SdfShape::Ellipsoid { r, .. } => {
                 let q = self.local(p);
                 Vec3::new(q.x / r.x, q.y / r.y, q.z / r.z).len().clamp(0.0, 1.0)
+            }
+            SdfShape::Leaf { a, b, .. } => {
+                let ab = b - a;
+                ((p - a).dot(ab) / ab.dot(ab).max(1e-18)).clamp(0.0, 1.0)
             }
             SdfShape::Tri { a, b, c, .. } => {
                 // From the first corner (the wing root) toward the far edge.
@@ -588,6 +729,14 @@ fn validate(s: &SdfShape) -> Result<(), String> {
             pos(minor, "torus minor radius")
         }
         SdfShape::Tri { t, .. } => pos(t, "tri thickness"),
+        SdfShape::Leaf { w, t, .. } => {
+            pos(w, "leaf width")?;
+            pos(t, "leaf thickness")
+        }
+        SdfShape::Gem { r, h, .. } => {
+            pos(r, "gem radius")?;
+            pos(h, "gem height")
+        }
     }
 }
 
@@ -596,11 +745,14 @@ fn prepare(items: &[SdfItem]) -> Result<Vec<Prepared>, String> {
     for it in items {
         validate(&it.shape)?;
         let (rot, origin) = match it.shape {
-            SdfShape::Ellipsoid { c, rot, .. } | SdfShape::RoundBox { c, rot, .. } | SdfShape::Torus { c, rot, .. } => {
-                (rot, c)
-            }
+            SdfShape::Ellipsoid { c, rot, .. }
+            | SdfShape::RoundBox { c, rot, .. }
+            | SdfShape::Torus { c, rot, .. }
+            | SdfShape::Gem { c, rot, .. } => (rot, c),
             SdfShape::Ball { c, .. } => (Vec3::ZERO, c),
-            SdfShape::Capsule { a, .. } | SdfShape::Cone { a, .. } | SdfShape::Tri { a, .. } => (Vec3::ZERO, a),
+            SdfShape::Capsule { a, .. } | SdfShape::Cone { a, .. } | SdfShape::Tri { a, .. } | SdfShape::Leaf { a, .. } => {
+                (Vec3::ZERO, a)
+            }
         };
         let inv_rot = if rot.x == 0.0 && rot.y == 0.0 && rot.z == 0.0 {
             None
@@ -612,6 +764,7 @@ fn prepare(items: &[SdfItem]) -> Result<Vec<Prepared>, String> {
         let axis = match it.shape {
             SdfShape::Capsule { a, b, .. } | SdfShape::Cone { a, b, .. } => Some(b - a),
             SdfShape::Tri { a, b, c, .. } => Some((b + c) * 0.5 - a),
+            SdfShape::Leaf { a, b, .. } => Some(b - a),
             _ => None,
         };
         let world_dir = it.dir.or(axis).filter(|d| d.len() > 1e-9).unwrap_or(Vec3::Y).normalized();
@@ -652,7 +805,7 @@ fn field_at(prep: &[Prepared], list: &[u32], p: Vec3, far: f64) -> f64 {
 const B: usize = 8;
 const B3: usize = B * B * B;
 /// Max active narrow-band blocks (each holds 8^3 samples); the cell grows until the model fits.
-const MAX_BLOCKS: usize = 60_000;
+const MAX_BLOCKS: usize = 150_000;
 
 struct Grid {
     h: f64,
@@ -738,6 +891,7 @@ fn build_grid(prep: &[Prepared], h: f64, lo: Vec3, hi: Vec3) -> Option<Grid> {
         .iter()
         .map(|p| match p.item.shape {
             SdfShape::Tri { billow, .. } => billow.abs(),
+            SdfShape::Leaf { bend, cup, b, a, w, .. } => bend.abs() * (b - a).len() + cup.abs() * w,
             _ => 0.0,
         })
         .fold(0.0, f64::max);
@@ -897,6 +1051,9 @@ pub fn sculpt_mesh(
             for (pr, it) in prep.iter_mut().zip(items) {
                 if it.shell > 0.0 {
                     pr.item.shell = it.shell.max(2.2 * h * jitter);
+                }
+                if let (SdfShape::Leaf { t, .. }, SdfShape::Leaf { t: t0, .. }) = (&mut pr.item.shape, &it.shape) {
+                    *t = t0.max(3.2 * h * jitter);
                 }
                 if let (SdfShape::Tri { t, .. }, SdfShape::Tri { t: t0, .. }) = (&mut pr.item.shape, &it.shape) {
                     *t = t0.max(2.2 * h * jitter);
@@ -1080,6 +1237,12 @@ fn rune_band(along: f64, t: f64, w: f64, h: f64) -> bool {
 
 fn item_color(pr: &Prepared, p: Vec3, h: f64) -> Option<[f32; 4]> {
     let c = pr.item.color?;
+    let base_col = || -> [f32; 4] {
+        match pr.item.color2 {
+        Some(c2) => mix4(c, c2, pr.grad_t(p)),
+        None => c,
+    }
+    };
     if let (Some((w, tc)), Some(ax)) = (pr.item.trim, pr.axis) {
         let r = p - ax.a;
         let u = r.dot(ax.u);
@@ -1090,10 +1253,11 @@ fn item_color(pr: &Prepared, p: Vec3, h: f64) -> Option<[f32; 4]> {
                 edge = edge.min(wd.abs());
             }
         }
+        if !pr.item.trim_runes && edge < w + h * 0.5 {
+            let cov = ((w - edge) / h.max(1e-9) + 0.5).clamp(0.0, 1.0);
+            return Some(mix4(base_col(), tc, cov));
+        }
         if edge < w {
-            if !pr.item.trim_runes {
-                return Some(tc);
-            }
             // Arc length around the axis along a hem, or distance along the axis on an open edge.
             let along = if hem <= edge + 1e-9 {
                 let (x, y) = (r.dot(ax.side), r.dot(ax.front));
@@ -1104,10 +1268,39 @@ fn item_color(pr: &Prepared, p: Vec3, h: f64) -> Option<[f32; 4]> {
             return Some(if rune_band(along, edge / w, w, h) { tc } else { mix4(c, [0.0, 0.0, 0.0, c[3]], 0.18) });
         }
     }
-    Some(match pr.item.color2 {
-        Some(c2) => mix4(c, c2, pr.grad_t(p)),
-        None => c,
-    })
+    if let (Some((kind, size, spacing, mc)), Some(ax)) = (pr.item.motif, pr.axis) {
+        let r = p - ax.a;
+        let base0 = ax.len - r.dot(ax.u) - pr.item.trim.map_or(0.0, |t| t.0);
+        if base0 > -size * 0.2 - h && base0 < size * 2.6 + h {
+            let (x, y) = (r.dot(ax.side), r.dot(ax.front));
+            let along0 = x.atan2(y) * (x * x + y * y).sqrt();
+            let sp = spacing.max(size);
+            let inside = |along: f64, base: f64| -> bool {
+                let lx = ((along / sp).rem_euclid(1.0) - 0.5) * sp / size;
+                let star = |cy: f64, s: f64| {
+                    let (qx, qy) = ((lx / s).abs(), ((base / size - cy) / s).abs());
+                    qx.sqrt() + qy.sqrt() < 1.0
+                };
+                let arch = |hh: f64| {
+                    let ax_ = lx.abs() * 2.0;
+                    let b0 = base / size;
+                    b0 < hh * (1.0 - ax_).max(0.0).powf(1.8) || b0 < 0.15
+                };
+                match kind {
+                    MotifKind::Star => star(1.0, 0.55),
+                    MotifKind::Spikes => arch(1.4),
+                    MotifKind::Crest => arch(1.0) || star(1.75, 0.5),
+                }
+            };
+            // Coverage over a few sub-cell offsets antialiases the painted edge.
+            let o = h * 0.35;
+            let cov = [(-o, -o), (o, -o), (-o, o), (o, o)].iter().filter(|(da, db)| inside(along0 + da, base0 + db)).count() as f64 / 4.0;
+            if cov > 0.0 {
+                return Some(mix4(base_col(), mc, cov));
+            }
+        }
+    }
+    Some(base_col())
 }
 
 /// Replays the blend per vertex so colors follow whichever shape owns the surface, then bakes shading.
@@ -1342,5 +1535,30 @@ mod tests {
         check(&m);
         let bb = m.aabb();
         assert!((bb.max.z - 30.0).abs() < 1.5, "height {:?}", bb);
+    }
+
+    #[test]
+    fn beasts_plants_leaves_and_gems_are_watertight() {
+        let mut items = crate::beast::build_beast(&crate::beast::BeastSpec {
+            antlers: Some([0.8, 0.7, 0.6, 1.0]),
+            ruff: Some([0.9, 0.8, 0.7, 1.0]),
+            ..crate::beast::BeastSpec::new(Vec3::ZERO, 10.0)
+        })
+        .expect("beast")
+        .items;
+        for (i, kind) in [crate::plant::PlantKind::Fern, crate::plant::PlantKind::Lavender, crate::plant::PlantKind::Hydrangea].into_iter().enumerate() {
+            items.extend(crate::plant::build_plant(&crate::plant::PlantSpec::new(Vec3::new(12.0 + 8.0 * i as f64, 0.0, 0.0), 5.0, kind)).expect("plant"));
+        }
+        items.push(item(SdfShape::Gem { c: Vec3::new(-8.0, 0.0, 3.0), r: 1.0, h: 3.0, facets: 6, rot: Vec3::ZERO }, 0.0));
+        items.push(SdfItem {
+            pattern: Pattern::Stones { size: 0.8, depth: 0.15 },
+            ..item(SdfShape::RoundBox { c: Vec3::new(-8.0, 6.0, 2.0), half: Vec3::new(2.0, 1.0, 2.0), round: 0.2, rot: Vec3::ZERO }, 0.0)
+        });
+        items.push(SdfItem {
+            pattern: Pattern::Leaves { size: 0.6, depth: 0.2 },
+            ..item(SdfShape::Ball { c: Vec3::new(-8.0, -6.0, 2.0), r: 2.0 }, 0.0)
+        });
+        let m = sculpt_mesh(&items, 0.08, 0, SculptShade::default(), 1).expect("sculpt");
+        check(&m);
     }
 }

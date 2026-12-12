@@ -938,6 +938,8 @@ fn render_framebuffer(
         corner_n: [Vec3; 3],
         is_smooth: bool,
         base: [f32; 3],
+        /// Per-corner vertex colors (already multiplied by the material color), interpolated across the triangle.
+        corner_base: Option<[[f32; 3]; 3]>,
         emissive: [f32; 3],
         alpha: f32,
         double_sided: bool,
@@ -976,6 +978,14 @@ fn render_framebuffer(
             } else {
                 ([0.66, 0.75, 0.86], [0.0, 0.0, 0.0], 1.0, false)
             };
+        let mat_rgb = base_rgb;
+        let has_mat = mesh.materials.get(f.mat_id as usize).is_some();
+        let corner_rgb = |ci: usize| -> [f32; 3] {
+            let c = f.colors[ci];
+            let c = [c[0].clamp(0.0, 1.0), c[1].clamp(0.0, 1.0), c[2].clamp(0.0, 1.0)];
+            if has_mat { [mat_rgb[0] * c[0], mat_rgb[1] * c[1], mat_rgb[2] * c[2]] } else { c }
+        };
+        let has_corner_colors = !f.colors.is_empty() && f.colors.len() == f.verts.len();
         if !f.colors.is_empty() && f.colors.len() == f.verts.len() {
             let inv_n = 1.0 / (f.colors.len() as f32);
             let mut avg = [0.0f32; 4];
@@ -1023,6 +1033,7 @@ fn render_framebuffer(
                     corner_n: [n0, n1, n2],
                     is_smooth,
                     base: base_rgb,
+                    corner_base: has_corner_colors.then(|| [corner_rgb(ca), corner_rgb(cb), corner_rgb(cc)]),
                     emissive: emissive_rgb,
                     alpha,
                     double_sided,
@@ -1036,6 +1047,10 @@ fn render_framebuffer(
                     corner_n: [n, n, n],
                     is_smooth: false,
                     base: base_rgb,
+                    corner_base: has_corner_colors.then(|| {
+                        let pos = |v: usize| f.verts.iter().position(|&x| x == v).unwrap_or(0);
+                        [corner_rgb(pos(tri[0])), corner_rgb(pos(tri[1])), corner_rgb(pos(tri[2]))]
+                    }),
                     emissive: emissive_rgb,
                     alpha,
                     double_sided,
@@ -1118,6 +1133,7 @@ fn render_framebuffer(
             };
             let key_dir = (cam.right * 0.45 + cam.up * 0.65 - cam.fwd * 0.62).normalized();
             let fill_dir = (-cam.right * 0.6 + cam.up * 0.3 - cam.fwd * 0.5).normalized();
+            let rim_dir = (-cam.right * 0.3 + cam.up * 0.5 + cam.fwd * 0.8).normalized();
 
             let mut translucent_indices: Vec<(f32, usize, bool)> = Vec::new();
             for (ti, t) in tris.iter().enumerate() {
@@ -1139,26 +1155,24 @@ fn render_framebuffer(
                     continue;
                 }
                 let flip = if back_facing { -1.0 } else { 1.0 };
-                if t.is_smooth {
-                    let shade = |nv: Vec3| -> [f32; 3] {
-                        let nv = nv * flip;
-                        let ndotk = nv.dot(key_dir).max(0.0);
-                        let ndotf = nv.dot(fill_dir).max(0.0);
-                        let hemi = 0.5 + 0.5 * nv.z;
-                        let lum = (0.24 + 0.16 * hemi + 0.52 * ndotk + 0.18 * ndotf) as f32;
+                let bases = t.corner_base.unwrap_or([t.base, t.base, t.base]);
+                if t.is_smooth || t.corner_base.is_some() {
+                    let ns = if t.is_smooth { t.corner_n } else { [t.face_n; 3] };
+                    let shade = |nv: Vec3, base: [f32; 3]| -> [f32; 3] {
+                        let (lum, warm) = studio_light(nv * flip, key_dir, fill_dir, rim_dir);
                         [
-                            ((t.base[0] * lum + t.emissive[0]) * 255.0).clamp(0.0, 255.0),
-                            ((t.base[1] * lum + t.emissive[1]) * 255.0).clamp(0.0, 255.0),
-                            ((t.base[2] * lum + t.emissive[2]) * 255.0).clamp(0.0, 255.0),
+                            ((base[0] * lum[0] + warm * base[0].sqrt() + t.emissive[0]) * 255.0).clamp(0.0, 255.0),
+                            ((base[1] * lum[1] + warm * base[1].sqrt() + t.emissive[1]) * 255.0).clamp(0.0, 255.0),
+                            ((base[2] * lum[2] + warm * base[2].sqrt() + t.emissive[2]) * 255.0).clamp(0.0, 255.0),
                         ]
                     };
                     fb.raster_tri_gouraud(
                         p0,
                         p1,
                         p2,
-                        shade(t.corner_n[0]),
-                        shade(t.corner_n[1]),
-                        shade(t.corner_n[2]),
+                        shade(ns[0], bases[0]),
+                        shade(ns[1], bases[1]),
+                        shade(ns[2], bases[2]),
                         *vp,
                     );
                 } else {
@@ -1231,6 +1245,22 @@ fn render_framebuffer(
 
         Ok(encode_png_rgb(width as u32, height as u32, &fb.rgb))
     })
+}
+
+/// Studio lighting for painted models: warm key, cool fill, sky/ground bounce and a back rim.
+/// Returns per-channel light and a small specular-ish sheen on the key side.
+fn studio_light(n: Vec3, key: Vec3, fill: Vec3, rim: Vec3) -> ([f32; 3], f32) {
+    let k = n.dot(key);
+    // Wrapped diffuse keeps the terminator soft like a sculpted mini under a softbox.
+    let kd = ((k + 0.25) / 1.25).max(0.0);
+    let fd = n.dot(fill).max(0.0);
+    let hemi = 0.5 + 0.5 * n.z;
+    let r = (1.0 - n.dot(-rim).abs()).max(0.0).powi(3) * (n.dot(rim).max(0.0) + 0.3).min(1.0);
+    let lum = |key_c: f64, fill_c: f64, sky: f64, ground: f64| -> f32 {
+        (0.10 + sky * hemi + ground * (1.0 - hemi) + key_c * kd + fill_c * fd + 0.22 * r) as f32
+    };
+    let spec = (k.max(0.0).powi(12) * 0.06) as f32;
+    ([lum(0.70, 0.14, 0.20, 0.10), lum(0.64, 0.16, 0.21, 0.08), lum(0.55, 0.22, 0.24, 0.07)], spec)
 }
 
 /// Render a 2x2 multi-view orthographic + isometric contact sheet of `mesh` into a PNG file.

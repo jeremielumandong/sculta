@@ -2686,7 +2686,7 @@ impl<'a> Parser<'a> {
                     cavity: num_kw(&["cavity"], 0.0)?.clamp(0.0, 1.0),
                     ridge: num_kw(&["ridge"], 0.0)?.clamp(0.0, 1.0),
                     mottle,
-                    max_faces: whole_count(num_kw(&["faces"], 150_000.0)?, &ctx)?.clamp(1_000, 200_000),
+                    max_faces: whole_count(num_kw(&["faces"], 150_000.0)?, &ctx)?.clamp(1_000, 600_000),
                 };
                 sculta_core::sdf::sculpt_mesh(&items, cell, smooth.min(8), shade, op_id).map_err(|e| format!("{ctx}: {e}"))?
             }
@@ -4058,8 +4058,19 @@ fn parse_sculpt_shapes(
     let Val::List(list) = v else {
         return Err(format!("{ctx}: sculpt expects a list of shape tuples like (\"ball\", x, y, z, r)"));
     };
-    let mut out = Vec::with_capacity(list.len());
-    for (i, item) in list.iter().enumerate() {
+    // Nested lists (comprehensions, helper results) flatten into the shape list.
+    fn flatten<'a>(vals: &'a [Val], acc: &mut Vec<&'a Val>) {
+        for v in vals {
+            match v {
+                Val::List(inner) if !matches!(inner.first(), Some(Val::Str(_))) => flatten(inner, acc),
+                _ => acc.push(v),
+            }
+        }
+    }
+    let mut flat: Vec<&Val> = Vec::with_capacity(list.len());
+    flatten(list, &mut flat);
+    let mut out = Vec::with_capacity(flat.len());
+    for (i, item) in flat.into_iter().enumerate() {
         let ictx = format!("{ctx}: shape {i}");
         let Val::List(parts) = item else {
             return Err(format!("{ictx}: expected a tuple like (\"ball\", x, y, z, r)"));
@@ -4070,6 +4081,18 @@ fn parse_sculpt_shapes(
         let subtract = kind_raw.starts_with('-');
         let paint = kind_raw.starts_with('~');
         let kind = kind_raw.trim_start_matches(['-', '~']);
+        if kind == "plant" {
+            out.extend(parse_plant(parts, &ictx)?);
+            continue;
+        }
+        if matches!(kind, "beast" | "animal" | "quadruped") {
+            let b = parse_beast(parts, k_default, &ictx)?;
+            let marks: Vec<String> =
+                b.marks.iter().map(|(n, p)| format!("{n}=({:.2},{:.2},{:.2})", p.x, p.y, p.z)).collect();
+            notes.push(format!("{ictx} beast landmarks: {}", marks.join(" ")));
+            out.extend(b.items);
+            continue;
+        }
         if kind == "figure" || kind == "head" {
             let fig = parse_figure(parts, kind == "head", k_default, &ictx)?;
             let marks: Vec<String> =
@@ -4088,6 +4111,9 @@ fn parse_sculpt_shapes(
         let mut open = 0.0;
         let mut trim: Option<(f64, [f32; 4])> = None;
         let mut trim_runes = false;
+        let mut motif: Option<(sculta_core::sdf::MotifKind, f64, f64, [f32; 4])> = None;
+        let mut up = Vec3::Z;
+        let mut foliage: Option<(f64, [f32; 4], Option<[f32; 4]>)> = None;
         let mut nums: Vec<f64> = Vec::new();
         let mut chain: Option<&Vec<Val>> = None;
         let mut j = 1;
@@ -4128,6 +4154,45 @@ fn parse_sculpt_shapes(
                     j += 2;
                     continue;
                 }
+                Val::Str(s) if s == "foliage" => {
+                    let form = format!("{ictx}: \"foliage\" needs size, (r, g, b)[, (r, g, b) tip color]");
+                    let size = parts.get(j + 1).ok_or(form.clone())?.as_num(&ictx)?;
+                    let c = parts.get(j + 2).ok_or(form.clone())?.as_rgba(&ictx)?;
+                    let c2 = match parts.get(j + 3) {
+                        Some(v @ Val::List(_)) => Some(v.as_rgba(&ictx)?),
+                        _ => None,
+                    };
+                    foliage = Some((size, c, c2));
+                    j += if c2.is_some() { 4 } else { 3 };
+                    continue;
+                }
+                Val::Str(s) if s == "up" => {
+                    up = parts.get(j + 1).ok_or(format!("{ictx}: \"up\" needs an (x, y, z) direction"))?.as_vec3(&ictx)?;
+                    j += 2;
+                    continue;
+                }
+                Val::Str(s) if s == "motif" => {
+                    let form = format!("{ictx}: \"motif\" needs \"star|spikes|crest\", size, spacing, (r, g, b)");
+                    let kind_s = match parts.get(j + 1) {
+                        Some(Val::Str(k)) => k.clone(),
+                        _ => return Err(form),
+                    };
+                    let mk = match kind_s.as_str() {
+                        "star" | "stars" => sculta_core::sdf::MotifKind::Star,
+                        "spikes" | "arches" => sculta_core::sdf::MotifKind::Spikes,
+                        "crest" => sculta_core::sdf::MotifKind::Crest,
+                        o => return Err(format!("{ictx}: unknown motif \"{o}\" (star, spikes, crest)")),
+                    };
+                    let size = parts.get(j + 2).ok_or(form.clone())?.as_num(&ictx)?;
+                    let spacing = parts.get(j + 3).ok_or(form.clone())?.as_num(&ictx)?;
+                    let c = parts.get(j + 4).ok_or(form.clone())?.as_rgba(&ictx)?;
+                    if !(size > 0.0) {
+                        return Err(format!("{ictx}: motif size must be > 0"));
+                    }
+                    motif = Some((mk, size, spacing, c));
+                    j += 5;
+                    continue;
+                }
                 Val::Str(s) if s == "runes" => {
                     trim_runes = parts.get(j + 1).ok_or(format!("{ictx}: \"runes\" needs 1 or 0"))?.as_num(&ictx)? > 0.0;
                     j += 2;
@@ -4140,7 +4205,7 @@ fn parse_sculpt_shapes(
                     j += 3;
                     continue;
                 }
-                Val::Str(s) if matches!(s.as_str(), "scales" | "plates" | "veins" | "bricks" | "noise" | "folds") => {
+                Val::Str(s) if matches!(s.as_str(), "scales" | "plates" | "veins" | "bricks" | "noise" | "folds" | "leaves" | "stones" | "planks") => {
                     let size = parts.get(j + 1).ok_or(format!("{ictx}: \"{s}\" needs size, depth"))?.as_num(&ictx)?;
                     let depth = parts.get(j + 2).ok_or(format!("{ictx}: \"{s}\" needs size, depth"))?.as_num(&ictx)?;
                     if !(size > 0.0) {
@@ -4152,6 +4217,9 @@ fn parse_sculpt_shapes(
                         "veins" => Pattern::Veins { size, depth },
                         "bricks" => Pattern::Bricks { size, depth },
                         "folds" => Pattern::Folds { size, depth },
+                        "leaves" => Pattern::Leaves { size, depth },
+                        "stones" => Pattern::Stones { size, depth },
+                        "planks" => Pattern::Planks { size, depth },
                         _ => Pattern::Noise { size, depth },
                     };
                     j += 3;
@@ -4175,7 +4243,7 @@ fn parse_sculpt_shapes(
         let v3 = |a: usize| Vec3::new(nums[a], nums[a + 1], nums[a + 2]);
         let rot_at = |a: usize| if nums.len() >= a + 3 { v3(a) } else { Vec3::ZERO };
         let mut push = |shape: SdfShape, k: f64| {
-            out.push(SdfItem { shape, subtract, k, color, color2, paint, pattern, dir, shell, open, trim, trim_runes })
+            out.push(SdfItem { shape, subtract, k, color, color2, paint, pattern, dir, shell, open, trim, trim_runes, motif })
         };
         match kind {
             "ball" | "sphere" => {
@@ -4208,6 +4276,71 @@ fn parse_sculpt_shapes(
             "torus" | "ring" => {
                 need(5, 8, "(x, y, z, R, r[, rotx, roty, rotz])")?;
                 push(SdfShape::Torus { c: v3(0), major: nums[3], minor: nums[4], rot: rot_at(5) }, k);
+            }
+            "leaf" | "blade" => {
+                need(8, 10, "(x0, y0, z0, x1, y1, z1, width, thickness[, bend, cup])")?;
+                let (a, b) = (v3(0), v3(3));
+                if (b - a).len() < 1e-9 {
+                    return Err(format!("{ictx}: leaf base and tip must differ"));
+                }
+                let bend = nums.get(8).copied().unwrap_or(0.0);
+                let cup = nums.get(9).copied().unwrap_or(0.0);
+                push(SdfShape::Leaf { a, b, w: nums[6], t: nums[7], bend, cup, up }, k);
+            }
+            "gem" | "crystal" => {
+                need(5, 9, "(x, y, z, r, h[, facets=6, rotx, roty, rotz])")?;
+                let facets = nums.get(5).copied().unwrap_or(6.0).round().clamp(3.0, 24.0) as u32;
+                let rot = if nums.len() >= 9 { v3(6) } else { Vec3::ZERO };
+                push(SdfShape::Gem { c: v3(0), r: nums[3], h: nums[4], facets, rot }, k);
+            }
+            "branch" | "tree" | "antler" => {
+                need(9, 15, "(x, y, z, dx, dy, dz, length, r, levels[, spread=35, ratio=0.72, side=1, lift=0, twist=137.5, seed=1])")?;
+                let opt = |i: usize, d: f64| nums.get(i).copied().unwrap_or(d);
+                let g = BranchGen {
+                    spread: opt(9, 35.0).to_radians(),
+                    ratio: opt(10, 0.72),
+                    side: opt(11, 1.0),
+                    lift: opt(12, 0.0),
+                    twist: opt(13, 137.5).to_radians(),
+                    seed: opt(14, 1.0) as u64,
+                };
+                let d = v3(3);
+                if d.len() < 1e-9 || !(nums[6] > 0.0) || !(nums[7] > 0.0) {
+                    return Err(format!("{ictx}: branch needs a nonzero direction, length and radius"));
+                }
+                let levels = nums[8].round().clamp(0.0, 7.0) as u32;
+                let mut segs: Vec<(Vec3, Vec3, f64, f64)> = Vec::new();
+                let mut tips: Vec<Vec3> = Vec::new();
+                g.grow(v3(0), d.normalized(), nums[6], nums[7], levels, 0.0, 1, &mut segs, &mut tips);
+                if segs.len() > 4000 {
+                    return Err(format!("{ictx}: branch made {} segments; lower levels", segs.len()));
+                }
+                for (si, (p0, p1, r0, r1)) in segs.into_iter().enumerate() {
+                    push(SdfShape::Capsule { a: p0, b: p1, ra: r0, rb: r1 }, if si == 0 { k } else { k.min(r0 * 0.6) });
+                }
+                if let Some((fs, fc, fc2)) = foliage {
+                    // Leafy clumps at every twig tip, lumpier where neighbors overlap.
+                    for (ti, tp) in tips.iter().enumerate() {
+                        let jit = |s: u64| g.rnd(ti as u64 + 911, s) - 0.5;
+                        let r = fs * (0.8 + 0.4 * g.rnd(ti as u64 + 37, 9));
+                        let c = *tp + Vec3::new(jit(1), jit(2), jit(3) + 0.25) * fs;
+                        out.push(SdfItem {
+                            shape: SdfShape::Ellipsoid { c, r: Vec3::new(r, r, r * 0.8), rot: Vec3::ZERO },
+                            subtract: false,
+                            k: fs * 0.45,
+                            color: Some(fc),
+                            color2: fc2,
+                            paint: false,
+                            pattern: Pattern::Leaves { size: fs * 0.22, depth: fs * 0.09 },
+                            dir: None,
+                            shell: 0.0,
+                            open: 0.0,
+                            trim: None,
+                            trim_runes: false,
+                            motif: None,
+                        });
+                    }
+                }
             }
             "spiral" | "helix" => {
                 need(9, 10, "(x0, y0, z0, x1, y1, z1, R, r, turns[, phase_deg])")?;
@@ -4253,7 +4386,7 @@ fn parse_sculpt_shapes(
                 }
             }
             other => {
-                return Err(format!("{ictx}: unknown kind \"{other}\" (use ball, cap, cone, ell, box, torus, tri, chain, spiral, figure, head; prefix - to cut, ~ to paint)"));
+                return Err(format!("{ictx}: unknown kind \"{other}\" (use ball, cap, cone, ell, box, torus, tri, chain, spiral, leaf, gem, branch, figure, head; prefix - to cut, ~ to paint)"));
             }
         }
     }
@@ -4261,6 +4394,152 @@ fn parse_sculpt_shapes(
 }
 
 /// `("figure", x, y, z, height, "key", value, ...)` or `("head", x, y, z, height, ...)` (chin point, head height).
+/// Recursive branching for antlers, tree limbs and roots.
+struct BranchGen {
+    spread: f64,
+    ratio: f64,
+    side: f64,
+    lift: f64,
+    twist: f64,
+    seed: u64,
+}
+
+impl BranchGen {
+    fn rnd(&self, a: u64, b: u64) -> f64 {
+        let mut h = a.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ b.wrapping_mul(0xC2B2_AE3D_27D4_EB4F) ^ self.seed.wrapping_mul(0x1656_67B1_9E37_79F9);
+        h ^= h >> 31;
+        h = h.wrapping_mul(0xD6E8_FEB8_6659_FD93);
+        h ^= h >> 29;
+        (h >> 11) as f64 / (1u64 << 53) as f64
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn grow(&self, p: Vec3, d: Vec3, len: f64, r: f64, level: u32, roll: f64, id: u64, out: &mut Vec<(Vec3, Vec3, f64, f64)>, tips: &mut Vec<Vec3>) {
+        let r_end = r * self.ratio.powf(0.9).max(0.3);
+        let (mut q, mut dir) = (p, d);
+        const SEGS: usize = 3;
+        for si in 0..SEGS {
+            let wob = |k: u64| (self.rnd(id * 8 + si as u64, k) - 0.5) * 0.35;
+            dir = (dir + Vec3::new(wob(1), wob(2), wob(3)) + Vec3::Z * (self.lift * 0.25)).normalized();
+            let q1 = q + dir * (len / SEGS as f64);
+            let (ra, rb) = (r + (r_end - r) * si as f64 / SEGS as f64, r + (r_end - r) * (si + 1) as f64 / SEGS as f64);
+            out.push((q, q1, ra, rb));
+            q = q1;
+        }
+        if level == 0 {
+            tips.push(q);
+            return;
+        }
+        let helper = if dir.z.abs() < 0.9 { Vec3::Z } else { Vec3::X };
+        let e1 = dir.cross(helper).normalized();
+        let e2 = dir.cross(e1);
+        let ang = roll + self.twist + (self.rnd(id, 7) - 0.5) * 0.6;
+        let perp = e1 * ang.cos() + e2 * ang.sin();
+        // Main continuation leans one way, the side shoot the other.
+        let lean = self.spread * if self.side < 1.0 { 0.35 } else { 0.5 };
+        let main = (dir * lean.cos() - perp * lean.sin()).normalized();
+        let sa = self.spread * if self.side < 1.0 { 1.2 } else { 0.5 };
+        let shoot = (dir * sa.cos() + perp * sa.sin()).normalized();
+        let nl = len * self.ratio;
+        self.grow(q, main, nl, r_end, level - 1, ang, id * 2, out, tips);
+        self.grow(q, shoot, nl * self.side.max(0.05), r_end * (0.55 + 0.4 * self.side.min(1.0)), level - 1, ang, id * 2 + 1, out, tips);
+    }
+}
+
+fn parse_plant(parts: &[Val], ctx: &str) -> Result<Vec<sculta_core::sdf::SdfItem>, String> {
+    use sculta_core::plant::{build_plant, PlantKind, PlantSpec};
+    let mut nums: Vec<f64> = Vec::new();
+    let mut j = 1;
+    while j < parts.len() && !matches!(parts[j], Val::Str(_)) {
+        nums.push(parts[j].as_num(ctx)?);
+        j += 1;
+    }
+    if nums.len() != 4 {
+        return Err(format!("{ctx}: plant expects x, y, z, height before its options (got {} numbers)", nums.len()));
+    }
+    let mut spec = PlantSpec::new(Vec3::new(nums[0], nums[1], nums[2]), nums[3], PlantKind::Broadleaf);
+    while j < parts.len() {
+        let key = parts[j].as_str(ctx)?.to_string();
+        let v = parts.get(j + 1).ok_or(format!("{ctx}: plant option \"{key}\" needs a value"))?;
+        let col = || v.as_rgba(ctx);
+        match key.as_str() {
+            "type" | "kind" | "species" => {
+                spec.kind = match v.as_str(ctx)? {
+                    "lavender" | "spike" | "foxglove" => PlantKind::Lavender,
+                    "broadleaf" | "hosta" | "leafy" => PlantKind::Broadleaf,
+                    "fern" => PlantKind::Fern,
+                    "hydrangea" | "bush" | "flowerbush" => PlantKind::Hydrangea,
+                    "grass" | "tuft" | "reeds" => PlantKind::Grass,
+                    o => return Err(format!("{ctx}: unknown plant type \"{o}\" (lavender, broadleaf, fern, hydrangea, grass)")),
+                }
+            }
+            "c" | "leaf" => spec.leaf = Some(col()?),
+            "c2" | "leaf2" => spec.leaf2 = Some(col()?),
+            "flower" => spec.flower = Some(col()?),
+            "flower2" => spec.flower2 = Some(col()?),
+            "count" | "n" => spec.count = v.as_num(ctx)?.round().clamp(1.0, 40.0) as u32,
+            "spread" => spec.spread = v.as_num(ctx)?,
+            "seed" => spec.seed = v.as_num(ctx)?.max(0.0) as u64,
+            o => return Err(format!("{ctx}: unknown plant option \"{o}\"")),
+        }
+        j += 2;
+    }
+    build_plant(&spec)
+}
+
+fn parse_beast(parts: &[Val], k_default: f64, ctx: &str) -> Result<sculta_core::beast::BeastOut, String> {
+    use sculta_core::beast::{build_beast, BeastSpec, Species};
+    let mut nums: Vec<f64> = Vec::new();
+    let mut j = 1;
+    while j < parts.len() && !matches!(parts[j], Val::Str(_)) {
+        nums.push(parts[j].as_num(ctx)?);
+        j += 1;
+    }
+    if nums.len() != 4 {
+        return Err(format!("{ctx}: beast expects x, y, z, withers_height before its options (got {} numbers)", nums.len()));
+    }
+    let mut spec = BeastSpec::new(Vec3::new(nums[0], nums[1], nums[2]), nums[3]);
+    if k_default > 0.0 {
+        spec.k = k_default;
+    }
+    while j < parts.len() {
+        let key = parts[j].as_str(ctx)?.to_string();
+        let v = parts.get(j + 1).ok_or(format!("{ctx}: beast option \"{key}\" needs a value"))?;
+        let col = || v.as_rgba(ctx);
+        match key.as_str() {
+            "species" | "kind" => {
+                spec.species = match v.as_str(ctx)? {
+                    "deer" | "stag" | "elk" | "moose" => Species::Deer,
+                    "horse" | "pony" | "unicorn" => Species::Horse,
+                    "dog" | "wolf" | "fox" | "cat" => Species::Dog,
+                    o => return Err(format!("{ctx}: unknown species \"{o}\" (deer, horse, dog)")),
+                }
+            }
+            "facing" | "turn" => spec.facing = v.as_num(ctx)?,
+            "build" => spec.build = v.as_num(ctx)?,
+            "coat" | "c" => spec.coat = col()?,
+            "belly" => spec.belly = Some(col()?),
+            "ruff" => spec.ruff = Some(col()?),
+            "hooves" | "paws" => spec.hooves = col()?,
+            "nose" => spec.nose = col()?,
+            "eyes" => spec.eyes = col()?,
+            "antlers" => spec.antlers = Some(col()?),
+            "antler_size" => spec.antler_size = v.as_num(ctx)?.clamp(0.3, 2.5),
+            "tines" => spec.tines = v.as_num(ctx)?.round().clamp(1.0, 7.0) as u32,
+            "mane" => spec.mane = Some(col()?),
+            "tail" => spec.tail = v.as_num(ctx)?.max(0.0),
+            "head_turn" => spec.head_turn = v.as_num(ctx)?,
+            "neck" | "neck_lift" => spec.neck_lift = v.as_num(ctx)?,
+            "stride" => spec.stride = v.as_num(ctx)?,
+            "fur" => spec.fur = v.as_num(ctx)? > 0.0,
+            "k" => spec.k = v.as_num(ctx)?,
+            o => return Err(format!("{ctx}: unknown beast option \"{o}\"")),
+        }
+        j += 2;
+    }
+    build_beast(&spec)
+}
+
 fn parse_figure(parts: &[Val], head_only: bool, k_default: f64, ctx: &str) -> Result<sculta_core::figure::FigureOut, String> {
     use sculta_core::figure::{build_figure, FigureSpec, HairStyle, Limb, Sleeves};
     let mut nums: Vec<f64> = Vec::new();
@@ -4327,7 +4606,20 @@ fn parse_figure(parts: &[Val], head_only: bool, k_default: f64, ctx: &str) -> Re
             "robe_open" => spec.robe_open = v.as_num(ctx)?,
             "cloak" | "cape" => spec.cloak = Some(col()?),
             "cloak_open" => spec.cloak_open = v.as_num(ctx)?,
-            "hood" => spec.hood = v.as_num(ctx)? > 0.0,
+            "hood" => {
+                let h = v.as_num(ctx)?;
+                spec.hood = h > 0.0;
+                spec.hood_size = h.max(1.0);
+            }
+            "straps" => spec.straps = Some(col()?),
+            "motif" => {
+                spec.motif = Some(match v {
+                    Val::Str(m) if m == "star" || m == "stars" => sculta_core::sdf::MotifKind::Star,
+                    Val::Str(m) if m == "spikes" || m == "arches" => sculta_core::sdf::MotifKind::Spikes,
+                    Val::Str(m) if m == "crest" => sculta_core::sdf::MotifKind::Crest,
+                    _ => return Err(format!("{ctx}: \"motif\" is \"star\", \"spikes\" or \"crest\"")),
+                })
+            }
             "mantle" | "capelet" => spec.mantle = Some(col()?),
             "trim" => spec.trim = Some(col()?),
             "hem" => spec.hem = v.as_num(ctx)?,
