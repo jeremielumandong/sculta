@@ -76,6 +76,7 @@ pub struct FigureSpec {
     pub bracers: Option<Rgba>,
     /// Embroidered rune bands inside every trim.
     pub runes: bool,
+    pub detail: bool,
     /// Hood size multiplier (1 = small hood on the back, 1.5+ = big draped cowl).
     pub hood_size: f64,
     /// Crossed chest straps (bandolier) with round medallions in the trim color.
@@ -127,6 +128,7 @@ impl FigureSpec {
             draw_head: true,
             bracers: None,
             runes: false,
+            detail: false,
             hood_size: 1.0,
             straps: None,
             motif: None,
@@ -410,7 +412,7 @@ pub fn build_figure(spec: &FigureSpec) -> Result<FigureOut, String> {
             marks.push(("belt_r", g.w(Vec3::new(-rx * 0.75, -ry * 0.6, 0.64 * b))));
         }
         if let Some(c) = spec.cloak {
-            let chem = hem + 0.01 * b;
+            let chem = hem + if spec.detail { -0.028 } else { 0.01 } * b;
             let rs = sw + 0.095 * b * wb.sqrt();
             let it = g.cone(Vec3::new(0.0, 0.025 * b, 1.0 * b), Vec3::new(0.0, 0.03 * b, 0.955 * b), neck_r + 0.045 * b, rs, kb * 0.3, Some(c));
             it.shell = 0.02 * b;
@@ -419,6 +421,9 @@ pub fn build_figure(spec: &FigureSpec) -> Result<FigureOut, String> {
             let it = g.cone(Vec3::new(0.0, 0.03 * b, 0.96 * b), Vec3::new(0.0, 0.07 * b, chem), rs + 0.005 * b, rs + 0.12 * b, kb * 1.5, Some(c));
             it.shell = 0.02 * b;
             it.open = spec.cloak_open;
+            if spec.detail {
+                it.scallop = Some((10, 0.048 * b));
+            }
             it.pattern = cloth_folds(0.11 * b, 0.012 * b);
             it.trim = spec.trim.map(|t| (0.022 * b * tw, t));
             it.motif = spec.motif.map(|m| (m, 0.085 * b, 0.19 * b, spec.trim.unwrap_or(rgb(0.85, 0.64, 0.3))));
@@ -451,7 +456,7 @@ pub fn build_figure(spec: &FigureSpec) -> Result<FigureOut, String> {
             it.pattern = cloth_folds(0.03 * b, 0.006 * b);
             it.dir = Some(Vec3::Z);
             // Follow the cloak's back surface (its cone runs from 0.96b to the hem, drifting back as it falls).
-            let chem = hem + 0.01 * b;
+            let chem = hem + if spec.detail { -0.028 } else { 0.01 } * b;
             let back_at = |z: f64| -> f64 {
                 if spec.cloak.is_some() {
                     let f = ((0.96 * b - z) / (0.96 * b - chem)).clamp(0.0, 1.0);
@@ -499,7 +504,16 @@ pub fn build_figure(spec: &FigureSpec) -> Result<FigureOut, String> {
             for s in [1.0f64, -1.0] {
                 let pts = [Vec3::new(s * 0.085 * b, 0.0, 0.965 * b), Vec3::new(s * 0.07 * b, fy(0.9 * b), 0.9 * b), Vec3::new(0.0, fy(0.79 * b) - 0.004 * b, 0.79 * b), Vec3::new(-s * 0.075 * b, fy(0.69 * b), 0.69 * b)];
                 for w in pts.windows(2) {
-                    g.cap(w[0], w[1], 0.011 * b, 0.011 * b, kb * 0.05, Some(sc));
+                    let r = if spec.detail { 0.015 * b } else { 0.011 * b };
+                    g.cap(w[0], w[1], r, r, kb * 0.05, Some(sc));
+                    if spec.detail {
+                        let edge = Vec3::new(s * 0.007, -0.013, 0.0) * b;
+                        for j in 0..5 {
+                            let a = w[0] + (w[1] - w[0]) * ((j as f64 + 0.2) / 5.0) + edge;
+                            let end = a + (w[1] - w[0]) * 0.1;
+                            g.cap(a, end, b * 0.0038, b * 0.0038, b * 0.0015, Some(gold)).paint = true;
+                        }
+                    }
                 }
                 let m = Vec3::new(s * 0.055 * b, fy(0.845 * b) - 0.012 * b, 0.845 * b);
                 g.torus(m, 0.016 * b, 0.0045 * b, Vec3::new(90.0, 0.0, 0.0), kb * 0.05, Some(gold));
@@ -543,6 +557,11 @@ pub fn build_figure(spec: &FigureSpec) -> Result<FigureOut, String> {
         it.paint = true;
         let it = g.ball(hp(Vec3::new(s * 0.14, -0.385, 0.486)), 0.016 * u, u * 0.003, Some(rgb(0.05, 0.04, 0.04)));
         it.paint = true;
+        if spec.detail {
+            g.ball(hp(Vec3::new(s * 0.14 - 0.012, -0.373, 0.499)), 0.011 * u, 0.002 * u, Some(rgb(1.0, 0.98, 0.88))).paint = true;
+            let flush = [skin[0], skin[1] * 0.79, skin[2] * 0.76, skin[3]];
+            g.ell(hp(Vec3::new(s * 0.2, -0.315, 0.39)), Vec3::new(0.092, 0.06, 0.04) * u, hrot, 0.066 * u, Some(flush)).paint = true;
+        }
         g.cap(hp(Vec3::new(s * 0.075, -0.375, 0.528)), hp(Vec3::new(s * 0.205, -0.35, 0.522)), 0.024 * u, 0.02 * u, hk * 0.4, Some(skin));
         let it = g.cap(hp(Vec3::new(s * 0.08, -0.4, 0.51)), hp(Vec3::new(s * 0.2, -0.375, 0.505)), 0.014 * u, 0.012 * u, u * 0.006, Some(rgb(0.16, 0.1, 0.08)));
         it.paint = true;
@@ -554,6 +573,11 @@ pub fn build_figure(spec: &FigureSpec) -> Result<FigureOut, String> {
     g.ball(hp(Vec3::new(0.0, -0.455, 0.325)), 0.052 * u, hk * 0.6, Some(skin));
     for s in [1.0, -1.0] {
         g.ball(hp(Vec3::new(s * 0.05, -0.415, 0.31)), 0.036 * u, hk * 0.5, Some(skin));
+    }
+    if spec.detail {
+        for s in [-1.0, 1.0] {
+            g.ball(hp(Vec3::new(s * 0.042, -0.448, 0.298)), 0.015 * u, 0.003 * u, Some(shade(skin, 0.42))).subtract = true;
+        }
     }
     let lips = spec.lips.unwrap_or([skin[0] * 0.9, skin[1] * 0.68, skin[2] * 0.66, 1.0]);
     g.cap(hp(Vec3::new(-0.08, -0.395, 0.235)), hp(Vec3::new(0.08, -0.395, 0.235)), 0.024 * u, 0.024 * u, hk * 0.5, Some(lips));
@@ -597,6 +621,23 @@ pub fn build_figure(spec: &FigureSpec) -> Result<FigureOut, String> {
             for s in [1.0, -1.0] {
                 let it = g.cap(hp(Vec3::new(s * 0.2, -0.12, 0.26)), hp(Vec3::new(s * 0.1 * bw, -0.24, 0.2 - 0.64 * len)), 0.14 * u * bw.sqrt(), 0.05 * u, hk * 1.2, Some(bc));
                 it.pattern = Pattern::Folds { size: 0.095 * u, depth: 0.018 * u };
+            }
+        }
+        if spec.detail {
+            let width = bw.sqrt();
+            for i in -2i32..=2 {
+                let x = i as f64 * 0.081 * width;
+                let f = i.abs() as f64 * 0.5;
+                let length = len * (1.0 - f * 0.32);
+                let root = hp(Vec3::new(x, -0.36 + 0.07 * f, 0.18));
+                let mid = hp(Vec3::new(x * 0.96, -0.45 + 0.055 * f, 0.18 - length * 0.46));
+                let tip = hp(Vec3::new(x * 0.56, -0.47 + 0.05 * f, 0.16 - length));
+                let tint = shade(bc, 0.86 + 0.045 * (i % 2) as f32);
+                for (a, b, ra, rb) in [(root, mid, 0.073, 0.069), (mid, tip, 0.069, 0.016)] {
+                    let lock = g.cap(a, b, ra * u, rb * u, 0.026 * u, Some(tint));
+                    lock.color2 = Some(bc);
+                    lock.pattern = Pattern::Fur { size: 0.085 * u, depth: 0.009 * u };
+                }
             }
         }
         for s in [1.0, -1.0] {

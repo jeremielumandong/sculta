@@ -27,11 +27,12 @@ pub struct PlantSpec {
     pub count: u32,
     pub spread: f64,
     pub seed: u64,
+    pub detail: bool,
 }
 
 impl PlantSpec {
     pub fn new(base: Vec3, height: f64, kind: PlantKind) -> Self {
-        Self { base, height, kind, leaf: None, leaf2: None, flower: None, flower2: None, count: 0, spread: 1.0, seed: 1 }
+        Self { base, height, kind, leaf: None, leaf2: None, flower: None, flower2: None, count: 0, spread: 1.0, seed: 1, detail: false }
     }
 }
 
@@ -64,7 +65,13 @@ pub fn build_plant(spec: &PlantSpec) -> Result<Vec<SdfItem>, String> {
     let mut out = Vec::new();
     let leaf = |out: &mut Vec<SdfItem>, a: Vec3, b: Vec3, w: f64, t: f64, bend: f64, cup: f64, c: Rgba, c2: Option<Rgba>, veins: bool| {
         let len = (b - a).len();
-        let pat = if veins { Pattern::Veins { size: len * 0.22, depth: t * 0.08 } } else { Pattern::None };
+        let pat = if spec.detail && veins {
+            Pattern::Ribs { size: len * 0.16, depth: t * 0.22 }
+        } else if veins {
+            Pattern::Veins { size: len * 0.22, depth: t * 0.08 }
+        } else {
+            Pattern::None
+        };
         // Blade faces up and out of its own axis, so upright leaves still show their face.
         let ax = (b - a).normalized();
         let side = ax.cross(Vec3::Z);
@@ -156,8 +163,14 @@ pub fn build_plant(spec: &PlantSpec) -> Result<Vec<SdfItem>, String> {
                     let fcol = [fc[0] + (fc2[0] - fc[0]) * t as f32, fc[1] + (fc2[1] - fc[1]) * t as f32, fc[2] + (fc2[2] - fc[2]) * t as f32, 1.0];
                     for bi in 0..4 {
                         let a2 = bi as f64 * std::f64::consts::FRAC_PI_2 + wi as f64 * 0.7;
+                        let at = if spec.detail { at + dir * (br * (r(wi as u64, bi + 20) - 0.5)) } else { at };
                         let off = Vec3::new(a2.cos(), a2.sin(), 0.0) * (br * 1.01);
-                        out.push(item(SdfShape::Ball { c: at + off, r: br }, br * 0.14, fcol, None, Pattern::None));
+                        let mut bud = item(SdfShape::Ball { c: at + off, r: br }, br * 0.14, fcol, None, Pattern::None);
+                        if spec.detail {
+                            bud.dir = Some(dir);
+                            bud.color2 = Some(fc2);
+                        }
+                        out.push(bud);
                     }
                 }
             }
@@ -188,7 +201,12 @@ pub fn build_plant(spec: &PlantSpec) -> Result<Vec<SdfItem>, String> {
                 // A leaf cups each head from below.
                 let outv = Vec3::new(ang.cos(), ang.sin(), 0.0);
                 leaf(&mut out, cc - Vec3::Z * (rr * 0.7), cc + outv * (rr * 1.6) - Vec3::Z * (rr * 0.5), rr * 1.45, h * 0.025, 0.28, 0.25, c, c2, true);
-                let mut it = item(SdfShape::Ball { c: cc, r: rr }, h * 0.05, fc, Some(fc2), Pattern::Scales { size: rr * 0.32, depth: rr * 0.12 });
+                let flowers = if spec.detail {
+                    Pattern::Florets { size: rr * 0.49, depth: rr * 0.15 }
+                } else {
+                    Pattern::Scales { size: rr * 0.32, depth: rr * 0.12 }
+                };
+                let mut it = item(SdfShape::Ball { c: cc, r: rr }, h * 0.05, fc, Some(fc2), flowers);
                 it.dir = Some(Vec3::Z);
                 out.push(it);
             }

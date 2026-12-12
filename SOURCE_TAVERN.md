@@ -51,3 +51,17 @@ separate program. All changes are released under the same license.
     the hem. Sculpting caches blade frames and culls nonintersecting shapes per grid scanline.
   - List comprehensions accept explicit values, e.g. `[win(a) for a in [-0.95,0.9]]`, under the
     existing iteration limits. The language card and constrained decoding grammar reflect this.
+- `sculpt` v8 adds detail at three scales.
+  - Pass `"detail",1` to a figure, head, beast or plant for features such as scalloped cloaks,
+    tapered beard locks, stitched straps, inner ears, antler burrs, leaf ribs and flower clusters.
+    On a hollow cap or cone, `"scallop",count,depth` shapes the far rim and carries trim with it.
+  - The relief patterns `"bark"`, `"fur"`, `"ribs"` (leaf blades) and `"florets"` take size and depth.
+    Use `"dir"` for the direction of wood grain or fur.
+  - `style="painted"|"ink"|"antique"` mixes warm edge highlights, dark recesses or worn color into
+    the vertex paint according to local curvature and orientation. The default is `"classic"`.
+    `strength=` sets the blend from 0 to 1. Independent `grain=(size,amount)` adds fine, repeatable
+    color variation in model space. The GLB carries these finishes in `COLOR_0`.
+  - Opaque preview materials respond to metallic and roughness with view-dependent highlights.
+    Named and quad previews up to 1024 px average four samples per pixel before drawing labels.
+    The mesher skips coloring discarded face-budget retries and keeps surface crossings slightly
+    clear of grid corners to avoid sliver triangles.

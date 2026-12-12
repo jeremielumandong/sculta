@@ -890,7 +890,7 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
         "revolve" => &["profile", "points", "pts", "segs", "segments", "rot", "rotate", "at", "center", "z0"],
         "arc_tube" => &["center", "at", "rx", "r_x", "rz", "r_z", "start", "start_deg", "a0", "end", "end_deg", "a1", "r", "tube_r", "radius", "segs", "segments", "arc_segs", "rot", "rotate", "z0"],
         "tube" => &["points", "pts", "r", "radius", "segs", "segments", "closed", "rot", "rotate", "at", "center", "z0"],
-        "sculpt" => &["shapes", "k", "blend", "cell", "res", "smooth", "cavity", "ridge", "mottle", "faces", "rot", "rotate", "at", "center", "z0"],
+        "sculpt" => &["shapes", "k", "blend", "cell", "res", "smooth", "cavity", "ridge", "mottle", "style", "strength", "grain", "faces", "rot", "rotate", "at", "center", "z0"],
         "extrude2d" => &["points", "pts", "z0", "z1", "holes", "rot", "rotate", "at", "center"],
         "pipe" | "hollow_cyl" => &["r_out", "ro", "outer", "r", "r_in", "ri", "inner", "h", "height", "len", "length", "segs", "segments", "axis", "rot", "rotate", "at", "center", "z0"],
         "loft" => &["sections", "profiles", "segs", "segments", "thickness", "t", "wall", "align", "exact", "rot", "rotate", "at", "center", "z0"],
@@ -2671,7 +2671,30 @@ impl<'a> Parser<'a> {
                     Some(_) => return Err(format!("{ctx}: mottle expects (size, amount)")),
                     None => None,
                 };
+                use sculta_core::sdf::PaintStyle;
+                let style = match kw.get("style").map(|v| v.as_str(&ctx)).transpose()?.unwrap_or("classic") {
+                    "classic" => PaintStyle::Classic,
+                    "painted" => PaintStyle::Painted,
+                    "ink" => PaintStyle::Ink,
+                    "antique" => PaintStyle::Antique,
+                    other => return Err(format!("{ctx}: unknown style '{other}' (classic, painted, ink, antique)")),
+                };
+                let grain = match kw.get("grain") {
+                    Some(Val::List(pair)) if pair.len() == 2 => {
+                        let size = pair[0].as_num(&ctx)?;
+                        let amount = pair[1].as_num(&ctx)?;
+                        if size <= 0.0 || !(0.0..=1.0).contains(&amount) {
+                            return Err(format!("{ctx}: grain needs a positive size and amount in 0..1"));
+                        }
+                        Some((size, amount))
+                    }
+                    Some(_) => return Err(format!("{ctx}: grain expects (size, amount)")),
+                    None => None,
+                };
                 let shade = sculta_core::sdf::SculptShade {
+                    style,
+                    strength: num_kw(&["strength"], 1.0)?.clamp(0.0, 1.0),
+                    grain,
                     cavity: num_kw(&["cavity"], 0.0)?.clamp(0.0, 1.0),
                     ridge: num_kw(&["ridge"], 0.0)?.clamp(0.0, 1.0),
                     mottle,
@@ -4101,6 +4124,7 @@ fn parse_sculpt_shapes(
         let mut trim: Option<(f64, [f32; 4])> = None;
         let mut trim_runes = false;
         let mut motif: Option<(sculta_core::sdf::MotifKind, f64, f64, [f32; 4])> = None;
+        let mut scallop = None;
         let mut up = Vec3::Z;
         let mut foliage: Option<(f64, [f32; 4], Option<[f32; 4]>)> = None;
         let mut nums: Vec<f64> = Vec::new();
@@ -4141,6 +4165,17 @@ fn parse_sculpt_shapes(
                         open = val.clamp(0.0, 179.0);
                     }
                     j += 2;
+                    continue;
+                }
+                Val::Str(s) if s == "scallop" => {
+                    let form = format!("{ictx}: scallop needs count (1..128) and positive depth");
+                    let count = parts.get(j + 1).ok_or_else(|| form.clone())?.as_num(&ictx)?;
+                    let depth = parts.get(j + 2).ok_or_else(|| form.clone())?.as_num(&ictx)?;
+                    if !(1.0..=128.0).contains(&count) || count.fract() != 0.0 || depth <= 0.0 {
+                        return Err(form);
+                    }
+                    scallop = Some((count as u32, depth));
+                    j += 3;
                     continue;
                 }
                 Val::Str(s) if s == "foliage" => {
@@ -4194,7 +4229,7 @@ fn parse_sculpt_shapes(
                     j += 3;
                     continue;
                 }
-                Val::Str(s) if matches!(s.as_str(), "scales" | "plates" | "veins" | "bricks" | "noise" | "folds" | "leaves" | "stones" | "planks" | "shingles" | "tiles") => {
+                Val::Str(s) if matches!(s.as_str(), "scales" | "plates" | "veins" | "bricks" | "noise" | "folds" | "leaves" | "stones" | "planks" | "shingles" | "tiles" | "bark" | "fur" | "ribs" | "florets") => {
                     let size = parts.get(j + 1).ok_or(format!("{ictx}: \"{s}\" needs size, depth"))?.as_num(&ictx)?;
                     let depth = parts.get(j + 2).ok_or(format!("{ictx}: \"{s}\" needs size, depth"))?.as_num(&ictx)?;
                     if !(size > 0.0) {
@@ -4206,6 +4241,11 @@ fn parse_sculpt_shapes(
                         "veins" => Pattern::Veins { size, depth },
                         "bricks" => Pattern::Bricks { size, depth },
                         "folds" => Pattern::Folds { size, depth },
+                        "ribs" if matches!(kind, "leaf" | "blade") => Pattern::Ribs { size, depth },
+                        "ribs" => return Err(format!("{ictx}: ribs requires a leaf blade")),
+                        "florets" => Pattern::Florets { size, depth },
+                        "bark" => Pattern::Bark { size, depth },
+                        "fur" => Pattern::Fur { size, depth },
                         "leaves" => Pattern::Leaves { size, depth },
                         "stones" => Pattern::Stones { size, depth },
                         "planks" => Pattern::Planks { size, depth },
@@ -4220,6 +4260,9 @@ fn parse_sculpt_shapes(
             }
             j += 1;
         }
+        if scallop.is_some() && (shell <= 0.0 || !matches!(kind, "cap" | "capsule" | "limb" | "cone" | "spike" | "tooth" | "claw")) {
+            return Err(format!("{ictx}: scallop needs a cap or cone with a positive shell thickness"));
+        }
         if paint && color.is_none() {
             return Err(format!("{ictx}: paint shape ~{kind} needs a color: (\"~{kind}\", ..., \"c\", (r, g, b))"));
         }
@@ -4233,7 +4276,7 @@ fn parse_sculpt_shapes(
         let v3 = |a: usize| Vec3::new(nums[a], nums[a + 1], nums[a + 2]);
         let rot_at = |a: usize| if nums.len() >= a + 3 { v3(a) } else { Vec3::ZERO };
         let mut push = |shape: SdfShape, k: f64| {
-            out.push(SdfItem { shape, subtract, k, color, color2, paint, pattern, dir, shell, open, trim, trim_runes, motif })
+            out.push(SdfItem { shape, subtract, k, color, color2, paint, pattern, dir, shell, open, trim, trim_runes, scallop, motif })
         };
         match kind {
             "arch" => {
@@ -4331,6 +4374,7 @@ fn parse_sculpt_shapes(
                             open: 0.0,
                             trim: None,
                             trim_runes: false,
+                            scallop: None,
                             motif: None,
                         });
                     };
@@ -4487,6 +4531,7 @@ fn parse_plant(parts: &[Val], ctx: &str) -> Result<Vec<sculta_core::sdf::SdfItem
             "flower2" => spec.flower2 = Some(col()?),
             "count" | "n" => spec.count = v.as_num(ctx)?.round().clamp(1.0, 40.0) as u32,
             "spread" => spec.spread = v.as_num(ctx)?,
+            "detail" => spec.detail = v.as_num(ctx)? > 0.0,
             "seed" => spec.seed = v.as_num(ctx)?.max(0.0) as u64,
             o => return Err(format!("{ctx}: unknown plant option \"{o}\"")),
         }
@@ -4539,6 +4584,7 @@ fn parse_beast(parts: &[Val], k_default: f64, ctx: &str) -> Result<sculta_core::
             "head_turn" => spec.head_turn = v.as_num(ctx)?,
             "neck" | "neck_lift" => spec.neck_lift = v.as_num(ctx)?,
             "stride" => spec.stride = v.as_num(ctx)?,
+            "detail" => spec.detail = v.as_num(ctx)? > 0.0,
             "fur" => spec.fur = v.as_num(ctx)? > 0.0,
             "k" => spec.k = v.as_num(ctx)?,
             o => return Err(format!("{ctx}: unknown beast option \"{o}\"")),
@@ -4647,6 +4693,7 @@ fn parse_figure(parts: &[Val], head_only: bool, k_default: f64, ctx: &str) -> Re
             "hands" => spec.hand_scale = v.as_num(ctx)?.clamp(0.6, 2.0),
             "head" => spec.draw_head = v.as_num(ctx)? > 0.0,
             "bracers" => spec.bracers = Some(col()?),
+            "detail" => spec.detail = v.as_num(ctx)? > 0.0,
             "runes" => spec.runes = v.as_num(ctx)? > 0.0,
             o => return Err(format!("{ctx}: unknown figure option \"{o}\"")),
         }

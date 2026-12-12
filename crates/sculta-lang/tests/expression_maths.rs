@@ -399,3 +399,61 @@ wrap = sculpt([("spiral",0,0,0,0,0,8,2,0.6,1,0,0.8,0.25)],cell=0.1)"#).unwrap();
     }
     assert!(err(r#"a=sculpt([("arch",0,0,0,4,1,6,2)])"#).contains("frame"));
 }
+
+#[test]
+fn paint_finishes_change_color_without_changing_topology_or_alpha() {
+    let render = |options: &str| {
+        let s = run(&format!(r#"p=sculpt([("ball",0,0,0,1,"c",(0.54,0.32,0.14,0.65))],cell=0.14{options})"#)).unwrap();
+        let mesh = s.get_part("p").unwrap();
+        let colors: Vec<_> = mesh.faces.iter().flat_map(|f| f.colors.iter().copied()).collect();
+        assert!(!colors.is_empty());
+        assert!(colors.iter().all(|c| c[3] == 0.65 && c.iter().all(|v| (0.0..=1.0).contains(v))));
+        (mesh.verts.clone(), colors)
+    };
+    let classic = render("");
+    assert_eq!(classic, render(r#",style="classic""#));
+    assert_eq!(classic, render(r#",style="ink",strength=0"#));
+    let mut previous = classic.1.clone();
+    for style in ["painted", "ink", "antique"] {
+        let options = format!(r#",style="{style}""#);
+        let (verts, colors) = render(&options);
+        assert_eq!(classic.0, verts);
+        assert_ne!(classic.1, colors);
+        assert_ne!(previous, colors);
+        previous = colors;
+    }
+    let grain = render(",grain=(0.35,0.12)");
+    assert_ne!(grain.1, classic.1);
+    assert_eq!(grain, render(",grain=(0.35,0.12)"));
+}
+
+#[test]
+fn sculpt_rejects_mistyped_paint_and_invalid_grain() {
+    for (bad, expected) in [
+        (r#"style="water""#, "unknown style"),
+        ("grain=1", "grain expects"),
+        ("grain=(0,0.8)", "positive size"),
+        ("grain=(1,1.1)", "amount"),
+    ] {
+        let message = err(&format!(r#"p=sculpt([("ball",0,0,0,1)],{bad})"#));
+        assert!(message.contains(expected), "{bad} produced {message}");
+    }
+    assert!(err(r#"p=sculpt([("ball",0,0,0,1,"ribs",1,0.1)])"#).contains("leaf blade"));
+}
+
+#[test]
+fn sculpt_fine_relief_changes_the_surface_and_keeps_it_closed() {
+    for (shape, pattern) in [
+        (r#""ball",0,0,0,1"#, "fur"),
+        (r#""ball",0,0,0,1"#, "florets"),
+        (r#""cap",0,0,0,0,0,2,0.7,0.5"#, "bark"),
+        (r#""leaf",0,0,0,3,0,0,1.5,0.3"#, "ribs"),
+    ] {
+        let plain = run(&format!("p=sculpt([({shape})],cell=0.085)")).unwrap();
+        let scene = run(&format!(r#"p=sculpt([({shape},"{pattern}",0.65,0.12,"c",(0.4,0.6,0.3))],cell=0.085)"#)).unwrap();
+        let mesh = scene.get_part("p").unwrap();
+        assert_ne!(plain.get_part("p").unwrap().verts, mesh.verts);
+        let inv = sculta_core::MeshInvariants::compute(mesh);
+        assert!(inv.watertight && inv.non_manifold_edges == 0 && inv.non_manifold_verts == 0);
+    }
+}

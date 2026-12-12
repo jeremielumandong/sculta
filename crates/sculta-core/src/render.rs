@@ -1,4 +1,4 @@
-//! Ultra-fast (<3 ms), zero-dependency pure-Rust headless software 3D preview renderer.
+//! Zero-dependency pure-Rust headless software 3D preview renderer.
 //!
 //! Renders a 2x2 multi-view studio contact sheet (Front / Right / Top / Isometric 3/4)
 //! with Z-buffered hemisphere+key+rim shading, per-face PBR base colors, sharp feature-edge
@@ -36,6 +36,31 @@ struct Framebuffer {
 }
 
 impl Framebuffer {
+    /// Resolve four subpixels in place before drawing labels at their native resolution.
+    fn resolve_2x(&mut self) {
+        let stride = self.w * 3;
+        self.w /= 2;
+        self.h /= 2;
+        for y in 0..self.h {
+            for x in 0..self.w {
+                let src = 2 * (y * stride + x * 3);
+                let dst = (y * self.w + x) * 3;
+                let z = src / 3;
+                let below = z + 2 * self.w;
+                self.zbuf[dst / 3] = self.zbuf[z].min(self.zbuf[z + 1])
+                    .min(self.zbuf[below]).min(self.zbuf[below + 1]);
+                for c in 0..3 {
+                    let i = src + c;
+                    let sum = self.rgb[i] as u16 + self.rgb[i + 3] as u16
+                        + self.rgb[i + stride] as u16 + self.rgb[i + stride + 3] as u16;
+                    self.rgb[dst + c] = ((sum + 2) / 4) as u8;
+                }
+            }
+        }
+        self.rgb.truncate(self.w * self.h * 3);
+        self.zbuf.truncate(self.w * self.h);
+    }
+
     fn reset(&mut self, w: usize, h: usize) {
         self.w = w;
         self.h = h;
@@ -941,6 +966,8 @@ fn render_framebuffer(
         /// Per-corner vertex colors (already multiplied by the material color), interpolated across the triangle.
         corner_base: Option<[[f32; 3]; 3]>,
         emissive: [f32; 3],
+        metallic: f32,
+        polish: f32,
         alpha: f32,
         double_sided: bool,
     }
@@ -979,7 +1006,10 @@ fn render_framebuffer(
                 ([0.66, 0.75, 0.86], [0.0, 0.0, 0.0], 1.0, false)
             };
         let mat_rgb = base_rgb;
-        let has_mat = mesh.materials.get(f.mat_id as usize).is_some();
+        let mat = mesh.materials.get(f.mat_id as usize);
+        let has_mat = mat.is_some();
+        let metallic = mat.map_or(0.0, |m| m.metallic.clamp(0.0, 1.0));
+        let polish = mat.map_or(0.0, |m| (1.0 - m.roughness / 0.55).clamp(0.0, 1.0));
         let corner_rgb = |ci: usize| -> [f32; 3] {
             let c = f.colors[ci];
             let c = [c[0].clamp(0.0, 1.0), c[1].clamp(0.0, 1.0), c[2].clamp(0.0, 1.0)];
@@ -1035,6 +1065,8 @@ fn render_framebuffer(
                     base: base_rgb,
                     corner_base: has_corner_colors.then(|| [corner_rgb(ca), corner_rgb(cb), corner_rgb(cc)]),
                     emissive: emissive_rgb,
+                    metallic,
+                    polish,
                     alpha,
                     double_sided,
                 });
@@ -1052,6 +1084,8 @@ fn render_framebuffer(
                         [corner_rgb(pos(tri[0])), corner_rgb(pos(tri[1])), corner_rgb(pos(tri[2]))]
                     }),
                     emissive: emissive_rgb,
+                    metallic,
+                    polish,
                     alpha,
                     double_sided,
                 });
@@ -1090,9 +1124,14 @@ fn render_framebuffer(
 
     RENDER_POOL.with(|pool| {
         let mut fb = pool.borrow_mut();
-        fb.reset(width, height);
+        // Bound the working buffer to the existing 2048-square preview limit.
+        let samples = if frame.is_none() && width.max(height) <= 1024 { 2 } else { 1 };
+        fb.reset(width * samples, height * samples);
 
-        for (label, cam, vp) in views {
+        for (_, cam, viewport) in views {
+            let (x0, y0, x1, y1) = *viewport;
+            let s = samples as i32;
+            let vp = &(x0 * s, y0 * s, x1 * s, y1 * s);
             let ssao_vp = if let Some(frame) = frame {
                 for (dst, &p) in proj_verts.iter_mut().zip(&mesh.verts) {
                     let [x, y, d] = frame.project(p);
@@ -1109,7 +1148,7 @@ fn render_framebuffer(
                 let v_span = (v_max - v_min).max(1e-4);
                 let d_span = (d_max - d_min).max(1e-4);
                 let inv_d_span = 1.0 / d_span;
-                let label_pad = 22.0f64.min(vph * 0.12);
+                let label_pad = (22.0 * samples as f64).min(vph * 0.12);
                 let scale = (0.86 * vpw / u_span).min(0.86 * (vph - label_pad) / v_span);
                 let cx = vp.0 as f64 + 0.5 * vpw;
                 let cy = vp.1 as f64 + 0.5 * label_pad + 0.5 * vph;
@@ -1156,15 +1195,22 @@ fn render_framebuffer(
                 }
                 let flip = if back_facing { -1.0 } else { 1.0 };
                 let bases = t.corner_base.unwrap_or([t.base, t.base, t.base]);
-                if t.is_smooth || t.corner_base.is_some() {
+                let glossy = t.polish > 0.0 || t.metallic > 0.0;
+                if t.is_smooth || t.corner_base.is_some() || glossy {
+                    let half = if glossy { (key_dir - view_dir).normalized() } else { Vec3::ZERO };
                     let ns = if t.is_smooth { t.corner_n } else { [t.face_n; 3] };
                     let shade = |nv: Vec3, base: [f32; 3]| -> [f32; 3] {
                         let (lum, warm) = studio_light(nv * flip, key_dir, fill_dir, rim_dir);
-                        [
-                            ((base[0] * lum[0] + warm * base[0].sqrt() + t.emissive[0]) * 255.0).clamp(0.0, 255.0),
-                            ((base[1] * lum[1] + warm * base[1].sqrt() + t.emissive[1]) * 255.0).clamp(0.0, 255.0),
-                            ((base[2] * lum[2] + warm * base[2].sqrt() + t.emissive[2]) * 255.0).clamp(0.0, 255.0),
-                        ]
+                        let sheen = if glossy {
+                            studio_glint(nv * flip, half, -view_dir, t.polish, t.metallic)
+                        } else {
+                            0.0
+                        };
+                        std::array::from_fn(|i| {
+                            let diffuse = base[i] * lum[i] * (1.0 - 0.28 * t.metallic);
+                            let reflection = sheen * (1.0 + (base[i] - 1.0) * t.metallic);
+                            ((diffuse + warm * base[i].sqrt() + reflection + t.emissive[i]) * 255.0).clamp(0.0, 255.0)
+                        })
                     };
                     fb.raster_tri_gouraud(
                         p0,
@@ -1230,7 +1276,12 @@ fn render_framebuffer(
                     fb.raster_tri_blend(p0, p1, p2, c0, c1, c2, t.alpha, *vp);
                 }
             }
+        }
 
+        if samples == 2 {
+            fb.resolve_2x();
+        }
+        for (label, _, vp) in views {
             fb.draw_label(vp.0 + 8, vp.1 + 8, label);
         }
 
@@ -1245,6 +1296,42 @@ fn render_framebuffer(
 
         Ok(encode_png_rgb(width as u32, height as u32, &fb.rgb))
     })
+}
+
+/// A tight softbox reflection and grazing glint for polished opaque materials.
+fn studio_glint(n: Vec3, half: Vec3, eye: Vec3, polish: f32, metallic: f32) -> f32 {
+    let alignment = n.dot(half).clamp(0.0, 1.0);
+    let rough = alignment.powi(12);
+    let sharp = rough.powi(6);
+    let lobe = rough + (sharp - rough) * polish as f64;
+    let grazing = (1.0 - n.dot(eye).clamp(0.0, 1.0)).powi(4);
+    (0.48 * polish + 0.56 * metallic) * (lobe + 0.42 * grazing) as f32
+}
+
+#[test]
+fn preview_resolves_subpixel_coverage_in_place() {
+    let mut fb = Framebuffer { w: 0, h: 0, rgb: Vec::new(), zbuf: Vec::new() };
+    fb.reset(6, 4);
+    fb.rgb.fill(0);
+    for (i, p) in fb.rgb.chunks_exact_mut(3).enumerate() {
+        p[0] = if i % 2 == 0 { 255 } else { 0 };
+        p[1] = (i * 2) as u8;
+        p[2] = 255;
+    }
+    fb.zbuf[23] = 0.3;
+    fb.resolve_2x();
+    assert_eq!(fb.zbuf, [2., 2., 2., 2., 2., 0.3]);
+    assert_eq!((fb.w, fb.h), (3, 2));
+    assert_eq!(fb.rgb, [128,7,255, 128,11,255, 128,15,255, 128,31,255, 128,35,255, 128,39,255]);
+}
+
+#[test]
+fn polished_highlight_follows_view_and_roughness() {
+    let n = Vec3::Z;
+    let off_axis = Vec3::new(0.6, 0.0, 0.8);
+    assert_eq!(studio_glint(n, n, n, 0.0, 0.0), 0.0);
+    assert!(studio_glint(n, n, n, 0.9, 0.0) > studio_glint(n, off_axis, n, 0.9, 0.0));
+    assert!(studio_glint(n, n, n, 0.0, 1.0) > 0.4);
 }
 
 /// Studio lighting for painted models: warm key, cool fill, sky/ground bounce and a back rim.
@@ -1273,7 +1360,7 @@ pub fn render_quad_png(mesh: &PolyMesh, path: &Path, size: usize) -> Result<(), 
     w.flush().map_err(|e| e.to_string())
 }
 
-/// Render a 2x2 studio contact sheet directly to PNG bytes in memory (<3 ms for 512x512).
+/// Render a 2x2 studio contact sheet directly to PNG bytes in memory.
 /// Each quadrant independently frames the mesh's exact 2D projected extents so elongated props stay readable.
 pub fn render_quad_png_bytes(mesh: &PolyMesh, size: usize) -> Result<Vec<u8>, String> {
     let size = size.clamp(128, 2048);

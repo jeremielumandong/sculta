@@ -5,6 +5,9 @@ use crate::math::Vec3;
 use crate::mesh::PolyMesh;
 use smallvec::smallvec;
 
+mod finish;
+pub use finish::PaintStyle;
+
 /// One SDF primitive. Rotations are XYZ Euler degrees about the primitive's own center.
 #[derive(Clone, Debug)]
 pub enum SdfShape {
@@ -66,6 +69,14 @@ pub enum Pattern {
     None,
     /// Domed plates separated by grooves (Voronoi cells of `size`).
     Scales { size: f64, depth: f64 },
+    /// Split, undulating grain stretched along the trunk or plank.
+    Bark { size: f64, depth: f64 },
+    /// Short tapered locks swept along the hair direction.
+    Fur { size: f64, depth: f64 },
+    /// Mirrored veins branching away from a leaf's center line.
+    Ribs { size: f64, depth: f64 },
+    /// Small four-lobed blooms covering a flower head.
+    Florets { size: f64, depth: f64 },
     /// Running-bond blocks of height `size` with mortar grooves.
     Bricks { size: f64, depth: f64 },
     /// Fractal value noise: bark, skin wrinkles, rough stone.
@@ -93,6 +104,10 @@ impl Pattern {
             Pattern::Scales { depth, .. }
             | Pattern::Bricks { depth, .. }
             | Pattern::Noise { depth, .. }
+            | Pattern::Bark { depth, .. }
+            | Pattern::Ribs { depth, .. }
+            | Pattern::Florets { depth, .. }
+            | Pattern::Fur { depth, .. }
             | Pattern::Plates { depth, .. }
             | Pattern::Veins { depth, .. }
             | Pattern::Leaves { depth, .. }
@@ -129,6 +144,8 @@ pub struct SdfItem {
     pub trim: Option<(f64, [f32; 4])>,
     /// Trim is an embroidered band: edge lines plus a row of glyphs instead of a solid color.
     pub trim_runes: bool,
+    /// Number of scallops and cut depth at the open end of a shell.
+    pub scallop: Option<(u32, f64)>,
     /// Caps/cones: ornaments (kind, size, spacing, color) painted above the hem trim.
     pub motif: Option<(MotifKind, f64, f64, [f32; 4])>,
 }
@@ -148,14 +165,20 @@ impl SdfItem {
             open: 0.0,
             trim: None,
             trim_runes: false,
+            scallop: None,
             motif: None,
         }
     }
 }
 
 /// Whole-model shading baked into vertex colors after meshing.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct SculptShade {
+    pub style: PaintStyle,
+    /// Blend from the classic color to the chosen finish.
+    pub strength: f64,
+    /// Fine color variation (size, amount), independent of geometry.
+    pub grain: Option<(f64, f64)>,
     /// Darken crevices and grooves (0..1).
     pub cavity: f64,
     /// Lighten convex ridges and plate tops (0..1).
@@ -164,6 +187,12 @@ pub struct SculptShade {
     pub mottle: Option<(f64, f64)>,
     /// Coarsen the cell until the mesh has at most this many triangles (0 = no limit).
     pub max_faces: usize,
+}
+
+impl Default for SculptShade {
+    fn default() -> Self {
+        Self { style: PaintStyle::Classic, strength: 1.0, grain: None, cavity: 0.0, ridge: 0.0, mottle: None, max_faces: 0 }
+    }
 }
 
 struct Prepared {
@@ -350,6 +379,11 @@ fn fbm(p: Vec3) -> f64 {
 
 /// Distance (in cell units) from `s` to the nearest Voronoi cell border, and squared distance to its own site.
 fn voronoi_edge(s: Vec3) -> (f64, f64) {
+    let (edge, dist, _) = voronoi_cell(s);
+    (edge, dist)
+}
+
+fn voronoi_cell(s: Vec3) -> (f64, f64, Vec3) {
     let (cx, cy, cz) = (s.x.floor() as i64, s.y.floor() as i64, s.z.floor() as i64);
     let mut f1 = f64::INFINITY;
     let mut c1 = Vec3::ZERO;
@@ -382,7 +416,7 @@ fn voronoi_edge(s: Vec3) -> (f64, f64) {
             edge = edge.min(((c1 + f) * 0.5 - s).dot(dir / l));
         }
     }
-    (edge, f1)
+    (edge, f1, c1)
 }
 
 /// Frame around `d` whose second axis points as close to +Z (up) as possible.
@@ -420,6 +454,46 @@ fn pattern_eval(pat: Pattern, q: Vec3, dir: Vec3, radial: bool, axis: Option<Axi
             let ramp = if span > 0.0 { (0.3 + 0.7 * u / span).clamp(0.3, 1.0) } else { 1.0 };
             let prof = c.powf(0.6);
             (depth * ramp * (prof - 1.0), (1.0 - prof) * ramp)
+        }
+        Pattern::Ribs { size, depth } => {
+            let s = size.max(1e-6);
+            let y = q.y.abs() / s;
+            let branch = q.x / s - 0.56 * y - 0.13 * y * y;
+            let rib = (1.0 - (branch - branch.round()).abs() * 6.0).max(0.0);
+            let mid = (1.0 - y * 6.0).max(0.0);
+            let relief = mid.max(0.68 * rib);
+            (depth * relief, 0.14 * (1.0 - relief))
+        }
+        Pattern::Florets { size, depth } => {
+            let q = q / size.max(1e-6);
+            let (edge, _, site) = voronoi_cell(q);
+            let (x, y) = frame(site.normalized());
+            let delta = q - site;
+            let (a, b) = (delta.dot(x), delta.dot(y));
+            let r2 = a * a + b * b;
+            let split = 4.0 * a * a * b * b / (r2 * r2 + 0.0001);
+            let bud = (1.0 - 42.0 * r2).max(0.0);
+            let petal = (edge * 5.0).clamp(0.0, 1.0) * (1.0 - 0.52 * split) * (1.0 - 0.44 * bud);
+            (depth * (petal - 0.57), (1.0 - petal) * 0.75)
+        }
+        Pattern::Bark { size, depth } | Pattern::Fur { size, depth } => {
+            let fur = matches!(pat, Pattern::Fur { .. });
+            let q = q / size.max(1e-6);
+            let v = q.dot(dir);
+            // A 3D field keeps grain continuous around the back of a branch.
+            let cross = q - dir * v;
+            let flow = cross + dir * (v * if fur { 0.33 } else { 0.082 });
+            let wave = value_noise(flow * 0.58);
+            let grain = value_noise(flow * 1.85 + Vec3::new(wave, -wave, 0.37 * wave));
+            let fine = value_noise(flow * 3.5 + Vec3::splat(0.55 * grain + wave));
+            if fur {
+                let tuft = 0.68 * grain + 0.32 * fine;
+                (depth * tuft, (0.145 - 0.30 * tuft).clamp(0.0, 1.0))
+            } else {
+                let split = (1.0 - 3.6 * (grain + 0.07 * fine).abs()).max(0.0);
+                let ridge = 0.30 * grain + 0.09 * fine + 0.27 * wave;
+                (depth * (ridge - 0.73 * split), (0.86 * split + 0.25 * (0.5 - ridge)).clamp(0.0, 1.0))
+            }
         }
         Pattern::Plates { size, depth } => {
             let s = size.max(1e-6);
@@ -593,6 +667,14 @@ impl Prepared {
         self.shaped(p, self.raw_dist(p))
     }
 
+    /// Use the same hem contour for clipping, piping and painted ornaments.
+    fn hem(&self, ax: Axis, r: Vec3) -> f64 {
+        let flat = ax.len - r.dot(ax.u);
+        let Some((count, depth)) = self.item.scallop else { return flat };
+        let angle = r.dot(ax.side).atan2(r.dot(ax.front));
+        flat - depth.min(ax.len * 0.9) * (0.5 + 0.5 * (angle * count as f64).cos())
+    }
+
     fn shaped(&self, p: Vec3, d: f64) -> f64 {
         let mut d = d;
         let t = self.item.shell;
@@ -600,7 +682,7 @@ impl Prepared {
             d = (d + t * 0.5).abs() - t * 0.5;
             if let Some(ax) = self.axis {
                 let u = (p - ax.a).dot(ax.u);
-                d = d.max(-u).max(u - ax.len);
+                d = d.max(-u).max(-self.hem(ax, p - ax.a));
             }
         }
         if self.item.open > 0.0 {
@@ -712,7 +794,11 @@ impl Prepared {
     }
 
     fn relief(&self, p: Vec3) -> (f64, f64) {
-        pattern_eval(self.item.pattern, self.local(p), self.pdir, self.radial, self.axis, self.item.open > 0.0)
+        let mut q = self.local(p);
+        if let (Pattern::Ribs { .. }, Some((u, side, _, _))) = (self.item.pattern, self.leaf) {
+            q = Vec3::new(q.dot(u), q.dot(side), 0.0);
+        }
+        pattern_eval(self.item.pattern, q, self.pdir, self.radial, self.axis, self.item.open > 0.0)
     }
 
     /// Gradient parameter 0..1 for two-color paint.
@@ -1201,7 +1287,8 @@ fn mesh_grid(
         if let Some(&v) = edge_vert.get(&key) {
             return v as usize;
         }
-        let t = (flo as f64 / (flo as f64 - fhi as f64)).clamp(0.0, 1.0);
+        // Separate nearly coincident crossings at grid corners without welding unrelated edges.
+        let t = (flo as f64 / (flo as f64 - fhi as f64)).clamp(0.002, 0.998);
         let p = grid.pos(lo) + (grid.pos(hi) - grid.pos(lo)) * t;
         let v = out.add_vert(p);
         edge_vert.insert(key, v as u32);
@@ -1262,8 +1349,10 @@ fn mesh_grid(
     let wants_color = prep.iter().any(|p| p.item.color.is_some())
         || shade.cavity > 0.0
         || shade.ridge > 0.0
-        || shade.mottle.is_some();
-    if wants_color {
+        || shade.mottle.is_some()
+        || shade.grain.is_some()
+        || shade.style != PaintStyle::Classic;
+    if wants_color && (shade.max_faces == 0 || out.faces.len() <= shade.max_faces) {
         paint_vertices(&mut out, &grid, prep, shade);
     }
     out.smooth_angle_deg = Some(180.0);
@@ -1337,7 +1426,7 @@ fn item_color(pr: &Prepared, p: Vec3, h: f64) -> Option<[f32; 4]> {
     if let (Some((w, tc)), Some(ax)) = (pr.item.trim, pr.axis) {
         let r = p - ax.a;
         let u = r.dot(ax.u);
-        let hem = ax.len - u;
+        let hem = pr.hem(ax, r);
         let mut edge = hem;
         if pr.item.open > 0.0 {
             if let Some(wd) = pr.wedge(p) {
@@ -1361,7 +1450,7 @@ fn item_color(pr: &Prepared, p: Vec3, h: f64) -> Option<[f32; 4]> {
     }
     if let (Some((kind, size, spacing, mc)), Some(ax)) = (pr.item.motif, pr.axis) {
         let r = p - ax.a;
-        let base0 = ax.len - r.dot(ax.u) - pr.item.trim.map_or(0.0, |t| t.0);
+        let base0 = pr.hem(ax, r) - pr.item.trim.map_or(0.0, |t| t.0);
         if base0 > -size * 0.2 - h && base0 < size * 2.6 + h {
             let (x, y) = (r.dot(ax.side), r.dot(ax.front));
             // Lock repeats to the hem circumference so folds cannot split the back ornament.
@@ -1400,7 +1489,18 @@ fn item_color(pr: &Prepared, p: Vec3, h: f64) -> Option<[f32; 4]> {
             }
         }
     }
-    Some(base_col())
+    let mut col = base_col();
+    if let (Pattern::Ribs { size, .. }, Some((u, side, _, _))) = (pr.item.pattern, pr.leaf) {
+        let q = pr.local(p);
+        let y = q.dot(side).abs() / size;
+        let branch = q.dot(u) / size - 0.56 * y - 0.13 * y * y;
+        let coverage = (h / size).max(0.07);
+        let rib = (1.0 - (branch - branch.round()).abs() / coverage).max(0.0);
+        let mid = (1.0 - y / (coverage * 1.45)).max(0.0);
+        let vein = [0.96, 0.94, 0.69 + 0.3 * col[2], col[3]];
+        col = mix4(col, vein, (0.22 * rib).max(0.46 * mid));
+    }
+    Some(col)
 }
 
 /// Replays the blend per vertex so colors follow whichever shape owns the surface, then bakes shading.
@@ -1425,6 +1525,11 @@ fn paint_vertices(out: &mut PolyMesh, grid: &Grid, prep: &[Prepared], shade: Scu
             ring_n[v] += 2.0;
         }
     }
+    for normal in &mut normals {
+        *normal = normal.normalized();
+    }
+    let styled = shade.style != PaintStyle::Classic && shade.strength > 0.0;
+    let bends = styled.then(|| finish::bends(out, &normals, h));
     let mut vcol = vec![WHITE; nv];
     for vi in 0..nv {
         let p = out.verts[vi];
@@ -1473,7 +1578,7 @@ fn paint_vertices(out: &mut PolyMesh, grid: &Grid, prep: &[Prepared], shade: Scu
                 f = smin(f, d, it.k.max(0.0));
             }
         }
-        let n = normals[vi].normalized();
+        let n = normals[vi];
         let mut light = 1.0 - 0.5 * groove * shade.cavity.max(0.4);
         if shade.cavity > 0.0 && n.is_finite() {
             // Distance-field occlusion: how much material crowds the vertex along its normal.
@@ -1499,6 +1604,10 @@ fn paint_vertices(out: &mut PolyMesh, grid: &Grid, prep: &[Prepared], shade: Scu
         }
         let l = light.clamp(0.0, 1.5) as f32;
         vcol[vi] = [(col[0] * l).min(1.0), (col[1] * l).min(1.0), (col[2] * l).min(1.0), col[3]];
+        if (styled || shade.grain.is_some()) && n.is_finite() {
+            let bend = bends.as_ref().map_or(0.0, |v| v[vi]);
+            vcol[vi] = finish::apply(vcol[vi], shade, p, n, h, bend, groove, (1.0 - light).max(0.0));
+        }
     }
     for face in out.faces.iter_mut() {
         face.colors = face.verts.iter().map(|&v| vcol[v]).collect();
@@ -1558,6 +1667,24 @@ mod tests {
     }
 
     #[test]
+    fn scalloped_shell_and_trim_share_the_same_edge() {
+        let mut it = item(SdfShape::Cone { a: Vec3::ZERO, b: Vec3::Z * 6.0, ra: 2.0, rb: 2.0 }, 0.0);
+        let gold = [0.9, 0.7, 0.3, 1.0];
+        it.shell = 0.4;
+        it.color = Some([0.2, 0.2, 0.3, 1.0]);
+        it.trim = Some((0.2, gold));
+        it.scallop = Some((2, 1.0));
+        let prep = prepare(&[it]).unwrap();
+        let pr = &prep[0];
+        let low = Vec3::new(0.0, -1.8, 4.9);
+        let high = Vec3::new(1.8, 0.0, 5.9);
+        for p in [low, high] {
+            assert!(pr.dist(p) < 0.0 && pr.dist(p + Vec3::Z * 0.2) > 0.0);
+            assert_eq!(item_color(pr, p, 0.04), Some(gold));
+        }
+    }
+
+    #[test]
     fn directed_gradient_uses_rotated_extent() {
         let shape = SdfShape::Ellipsoid { c: Vec3::ZERO, r: Vec3::new(3.0, 1.0, 1.0), rot: Vec3::new(0.0, 90.0, 0.0) };
         let prep = prepare(&[SdfItem { dir: Some(Vec3::Z), ..item(shape, 0.0) }]).unwrap();
@@ -1573,6 +1700,20 @@ mod tests {
         assert!(prep[0].dist(Vec3::X * 1.8) < 0.0);
         assert!(prep[0].dist(Vec3::Z * 2.8) < 0.0);
         assert!(prep[0].dist(Vec3::new(1.8, 0.0, 2.8)) > 0.0);
+    }
+
+    #[test]
+    fn grid_aligned_surfaces_avoid_corner_slivers() {
+        // The broad-phase radius is exactly 3, so all six planes coincide with grid samples.
+        let block = SdfShape::RoundBox { c: Vec3::ZERO, half: Vec3::new(1.0, 2.0, 2.0), round: 0.0, rot: Vec3::ZERO };
+        let mesh = sculpt_mesh(&[item(block, 0.0)], 0.125, 0, SculptShade::default(), 1).unwrap();
+        let inv = MeshInvariants::compute(&mesh);
+        assert!(inv.watertight);
+        assert_eq!(inv.degenerate_faces, 0);
+        assert!(mesh.verts.iter().all(|p| {
+            let distance = (p.x.abs() - 1.0).max(p.y.abs() - 2.0).max(p.z.abs() - 2.0);
+            distance.abs() <= 0.000251
+        }));
     }
 
     #[test]
@@ -1633,7 +1774,7 @@ mod tests {
                 )
             },
         ];
-        let shade = SculptShade { cavity: 0.5, ridge: 0.3, mottle: Some((0.3, 0.1)), max_faces: 60_000 };
+        let shade = SculptShade { cavity: 0.5, ridge: 0.3, mottle: Some((0.3, 0.1)), max_faces: 60_000, ..SculptShade::default() };
         let m = sculpt_mesh(&items, 0.012, 1, shade, 1).expect("sculpt");
         check(&m);
         assert!(m.faces.iter().all(|f| f.colors.len() == f.verts.len()));
@@ -1654,7 +1795,7 @@ mod tests {
         spec.arms[1] = Limb::Target(Vec3::new(-6.0, -4.0, 18.0));
         let fig = build_figure(&spec).expect("figure");
         assert!(fig.marks.iter().any(|(n, _)| *n == "r_hand"));
-        let shade = SculptShade { cavity: 0.5, ridge: 0.3, mottle: None, max_faces: 80_000 };
+        let shade = SculptShade { cavity: 0.5, ridge: 0.3, mottle: None, max_faces: 80_000, ..SculptShade::default() };
         let m = sculpt_mesh(&fig.items, 0.2, 0, shade, 1).expect("sculpt");
         check(&m);
         let bb = m.aabb();
